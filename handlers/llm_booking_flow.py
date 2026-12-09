@@ -186,6 +186,7 @@ _FIELD_BTN_RE = re.compile(r'(?:Поле|Алаң)\s*(\d+)\s*\((\S+)\)')
 # it leaves four groups with only two filled, so callers take the non-empty ones.
 # The dash class covers en dash (what the T strings actually use), em dash and
 # hyphen, so an edit to the button title cannot silently stop this matching.
+_DURATION_MARKER_RE = re.compile(r"\b(час|сағат|полтора|жарым)", re.IGNORECASE)
 _EARLIER_BTN_RE = re.compile(
     r'(?:Начать)\s*(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})'
     r'|(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})\s*бастау',
@@ -324,7 +325,7 @@ class LlmBookingFlowHandler:
             current_data = self.helper.draft_to_data(draft)
             current_data["lang"] = lang
             merged = self.helper.merge_data(current_data, data)
-            self._resolve_times(merged, data)
+            self._resolve_times(merged, data, user_message)
 
             if merged.get("format") and not merged.get("field"):
                 merged["field"] = self._resolve_field_id(
@@ -335,7 +336,10 @@ class LlmBookingFlowHandler:
             return self._with_platform_link(self._evaluate_and_respond(merged), merged, chat_id, phone, user_message)
 
         # Create a new draft with whatever data was extracted
-        self._resolve_times(data, data)
+        self._resolve_times(data, data, user_message)
+        if data.get("format"):
+            # end may only be known now; re-resolve so availability uses final times/date
+            data["field"] = self._resolve_field_id(data["format"], data)
         client_token = str(uuid.uuid4())
 
         create_kwargs: dict = {"phone": phone, "client_token": client_token}
@@ -404,11 +408,12 @@ class LlmBookingFlowHandler:
             return reply
 
     @staticmethod
-    def _resolve_times(target: dict, extracted: dict) -> None:
+    def _resolve_times(target: dict, extracted: dict, user_message: str) -> None:
         """Fill the missing time from a stated duration and apply the night date shift."""
         dur = extracted.get("duration_minutes")
-        if dur and 30 <= dur <= 720 and not extracted.get("time_end"):
-            target["time_end"] = None  # fresh duration beats a stale end
+        if (dur and 30 <= dur <= 720 and not extracted.get("time_end")
+                and _DURATION_MARKER_RE.search(user_message)):
+            target["time_end"] = None  # duration stated in THIS message beats a stale end
         target["date"], target["time_start"], target["time_end"] = resolve_booking_times(
             target.get("date"), target.get("time_start"), target.get("time_end"),
             dur, now_almaty(),
