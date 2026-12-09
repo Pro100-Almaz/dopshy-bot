@@ -187,3 +187,26 @@ def test_ampm_question_keeps_client_date_when_night_reading_shifted(monkeypatch)
     reply = h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "03:00"}, "ru",
                              "2026-12-09")
     assert _titles(reply) == ["03:00", "15:00"] and t["date"] == "2026-12-09"
+
+
+def _flagged(ts, te=None):
+    return {"time_ampm_ambiguous": True, "time_start": ts, "time_end": te}
+
+
+def test_ampm_never_asks_about_24h_hour_in_message(now15):
+    t = {"date": "2026-12-10", "time_start": "21:00", "time_end": None}
+    assert h._ampm_question(t, _flagged("21:00"), "ru", "2026-12-10", "завтра в 21:00") is None
+    assert t["time_start"] == "21:00"
+
+
+def test_ampm_never_asks_about_24h_range_in_message(now15):
+    t = {"date": "2026-12-10", "time_start": "21:00", "time_end": "23:00"}
+    assert h._ampm_question(t, _flagged("21:00", "23:00"), "ru", "2026-12-10",
+                            "завтра 21:00-23:00") is None
+    assert (t["time_start"], t["time_end"]) == ("21:00", "23:00")
+
+
+def test_ampm_asks_when_extractor_picked_evening_for_bare_hour(now15):
+    t = {"date": "2026-12-10", "time_start": "21:00", "time_end": None}
+    reply = h._ampm_question(t, _flagged("21:00"), "kk", "2026-12-10", "ертең сағат 9-да")
+    assert _titles(reply) == ["09:00", "21:00"]
