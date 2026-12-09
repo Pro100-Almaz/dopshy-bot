@@ -69,6 +69,7 @@ def get_ai_response(
     kwargs = dict(
         model=config.MODEL_NAME,
         messages=messages,
+        temperature=0.2 if is_dopsy else 0.6,
         reasoning_effort="none",
         max_completion_tokens=1024,
     )
@@ -130,6 +131,7 @@ def get_booking_reply(
             {"role": "system", "content": system_content},
             {"role": "user", "content": user_text},
         ],
+        temperature=0.5,
         reasoning_effort="none",
         max_completion_tokens=400,
     )
@@ -190,6 +192,7 @@ def get_question_reply(lang: str, template: str, history: list, actor: str | Non
     response = _client.chat.completions.create(
         model=config.MODEL_NAME,
         messages=messages,
+        temperature=0.3,
         reasoning_effort="none",
         max_completion_tokens=100,
     )
@@ -219,6 +222,7 @@ def route_incoming_message(history: list, user_message: str,
     try:
         response = _client.chat.completions.create(
             model=config.INTENT_MODEL,
+            temperature=0,
             reasoning_effort="none",
             messages=messages,
             tools=[tool],
@@ -376,6 +380,7 @@ def route_trial_message(
     try:
         response = _client.chat.completions.create(
             model=config.INTENT_MODEL,
+            temperature=0,
             reasoning_effort="none",
             messages=messages,
             tools=[SELECT_TRIAL_INTENT_LLM],

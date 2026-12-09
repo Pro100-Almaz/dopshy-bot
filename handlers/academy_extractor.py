@@ -129,6 +129,7 @@ def extract_trial_details(
     try:
         response = client.chat.completions.create(
             model=config.EXTRACTOR_MODEL,
+            temperature=0,
             reasoning_effort="none",
             messages=messages,
             tools=[EXTRACT_TRIAL_DATA_LLM],
