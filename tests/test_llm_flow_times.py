@@ -28,6 +28,13 @@ def test_new_duration_overrides_stale_end(now15):
     assert t["time_end"] == "22:00"
 
 
+def test_kazakh_without_special_letters_is_duration_marker(now15):
+    t = {"date": "2026-12-10", "time_start": "19:00", "time_end": "21:00"}
+    h._resolve_times(t, {"time_start": None, "time_end": None, "duration_minutes": 180},
+                     "3 сагатка")
+    assert t["time_end"] == "22:00"
+
+
 def test_explicit_end_beats_duration(now15):
     t = {"date": None, "time_start": "19:00", "time_end": "23:00"}
     h._resolve_times(t, {"time_start": "19:00", "time_end": "23:00", "duration_minutes": 120},

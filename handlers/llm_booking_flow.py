@@ -181,12 +181,13 @@ T = {
 
 
 _FIELD_BTN_RE = re.compile(r'(?:Поле|Алаң)\s*(\d+)\s*\((\S+)\)')
+# A duration word in the user's message (hour / Kazakh сағат, also typed без ғ / half).
+_DURATION_MARKER_RE = re.compile(r"\b(час|са[ғг]ат|полтора|жарым)", re.IGNORECASE)
 # Earlier-start button reply: "Начать 17:30–19:30" (ru) / "17:30–19:30 бастау" (kk).
 # The verb sits on opposite sides in the two languages, hence the alternation —
 # it leaves four groups with only two filled, so callers take the non-empty ones.
 # The dash class covers en dash (what the T strings actually use), em dash and
 # hyphen, so an edit to the button title cannot silently stop this matching.
-_DURATION_MARKER_RE = re.compile(r"\b(час|сағат|полтора|жарым)", re.IGNORECASE)
 _EARLIER_BTN_RE = re.compile(
     r'(?:Начать)\s*(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})'
     r'|(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})\s*бастау',
@@ -562,7 +563,7 @@ class LlmBookingFlowHandler:
         has_field = data.get("field") is not None
         has_name = data.get("customer_name") is not None
 
-        # ── Rule 6: only one of start/end provided → ask for both ──
+        # ── Rule 6: only one of start/end provided → ask for the missing one, echoing the known one ──
         if has_ts != has_te:
             if has_ts:
                 return self.asker.localize(lang, "ask_end_time", ts=data["time_start"])
