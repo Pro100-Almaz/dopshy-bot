@@ -7,10 +7,11 @@ load_dotenv()
 
 # OpenAI
 OPENAI_API_KEY: str = os.environ["OPENAI_API_KEY"]
-MODEL_NAME: str = "gpt-5.2"
-EXTRACTOR_MODEL: str = "gpt-4.1"
-INTENT_MODEL: str = "gpt-4.1"
+MODEL_NAME: str = "gpt-5.5"
+EXTRACTOR_MODEL: str = "gpt-5.5"
+INTENT_MODEL: str = "gpt-5.5"
 EMBEDDING_MODEL: str = "text-embedding-3-small"
+TRANSCRIBE_MODEL: str = "gpt-4o-transcribe"
 
 # A network blip on the embeddings call used to hang RAG retrieval
 # indefinitely (no timeout), silently blocking the whole reply pipeline.

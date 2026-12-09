@@ -28,7 +28,7 @@ def _extract(prompt: str, tool: dict, empty: Dict[str, Any],
     try:
         response = client.chat.completions.create(
             model=config.EXTRACTOR_MODEL,
-            temperature=0,
+            reasoning_effort="none",
             messages=messages,
             tools=[tool],
             tool_choice={"type": "function",
