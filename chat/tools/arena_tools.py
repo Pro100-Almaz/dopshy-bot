@@ -119,8 +119,26 @@ EXTRACT_DATA_LLM = {
                 },
                 "time_end": {
                     "type": ["string", "null"],
-                    "description": "Время окончания, формат HH:MM (24h). "
-                                    "Return null unless the user explicitly states a time."
+                    # --- Русский ---
+                    "description": "Время окончания, формат HH:MM (24h). ТОЛЬКО явно названное "
+                                   "время окончания. НЕ вычисляй его из длительности («на 2 часа» → "
+                                   "time_end=null, длительность пиши в duration_minutes). "
+                                   "null, если время окончания не названо.\n\n"
+                                   # --- Қазақша ---
+                                   "Аяқталу уақыты, HH:MM пішімі (24с). ТЕК анық аталған аяқталу "
+                                   "уақыты. Оны ұзақтықтан ЕСЕПТЕМЕ («2 сағатқа» → time_end=null, "
+                                   "ұзақтықты duration_minutes-қа жаз). Аталмаса — null."
+                },
+                "duration_minutes": {
+                    "type": ["integer", "null"],
+                    # --- Русский ---
+                    "description": "Длительность брони в минутах, если клиент назвал длительность: "
+                                   "«на 2 часа» → 120, «полтора часа» → 90, «2:30» как длительность → 150, "
+                                   "«час», «на 1 час» → 60. null, если длительность не названа.\n\n"
+                                   # --- Қазақша ---
+                                   "Брондың ұзақтығы минутпен, егер клиент ұзақтықты атаса: "
+                                   "«2 сағатқа» → 120, «1 жарым сағат» → 90, «2 сағат 30 минут» → 150, "
+                                   "«1 сағатқа» → 60. Ұзақтық аталмаса — null."
                 },
                 "field": {
                     "type": ["string", "null"],
@@ -157,7 +175,7 @@ EXTRACT_DATA_LLM = {
                                    "Return null unless the user explicitly states a name."
                 }
             },
-            "required": ["date", "time_start", "time_end", "field", "players", "name"]
+            "required": ["date", "time_start", "time_end", "duration_minutes", "field", "players", "name"]
         }
     }
 }
