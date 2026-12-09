@@ -36,8 +36,7 @@ def test_ampm_candidates_none_left():
 
 
 def test_ampm_candidates_twelve():
-    assert ampm_candidates("2026-12-10", "12:00", None, at(15)) == [
-        ("12:00", None), ("00:00", None)]
+    assert ampm_candidates("2026-12-10", "12:00", None, at(15)) == []
 
 
 def test_ampm_ignored_for_24h_hours():

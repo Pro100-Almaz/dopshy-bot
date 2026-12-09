@@ -249,7 +249,7 @@ def resolve_booking_times(
 def ampm_candidates(
     date_str: str | None, time_start: str | None, time_end: str | None, now: datetime,
 ) -> list[tuple[str, str | None]]:
-    """Morning/evening readings of a 1–12 start hour that are still in the future.
+    """Morning/evening readings of a 1–11 start hour that are still in the future.
 
     The end moves with the start (same +12h, modulo 24h). Each reading goes
     through resolve_booking_times (night rule) and normalize_end_time
@@ -258,8 +258,8 @@ def ampm_candidates(
     if not date_str or not time_start:
         return []
     hour = int(time_start[:2])
-    if not 1 <= hour <= 12:
-        return []
+    if not 1 <= hour <= 11:
+        return []  # a bare 12 is noon; «12 ночи» carries a night marker
 
     def shift(t: str, by: int) -> str:
         return f"{(int(t[:2]) + by) % 24:02d}{t[2:5]}"
