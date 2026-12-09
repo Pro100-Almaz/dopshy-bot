@@ -60,7 +60,8 @@ def _titles(reply):
 
 def test_ampm_question_two_buttons(now15):
     t = {"date": "2026-12-10", "time_start": "09:00", "time_end": "11:00"}
-    reply = h._ampm_question(t, {"time_ampm_ambiguous": True}, "ru")
+    reply = h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "09:00"}, "ru",
+                             "2026-12-10")
     assert "утро или вечер" in json.loads(reply)["body"]["text"]
     assert _titles(reply) == ["09:00–11:00", "21:00–23:00"]
     assert t["time_start"] is None and t["time_end"] is None
@@ -68,20 +69,23 @@ def test_ampm_question_two_buttons(now15):
 
 def test_ampm_question_midnight_title(now15):
     t = {"date": "2026-12-10", "time_start": "10:00", "time_end": "12:00"}
-    assert _titles(h._ampm_question(t, {"time_ampm_ambiguous": True}, "kk")) == [
+    assert _titles(h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "10:00"},
+                                    "kk", "2026-12-10")) == [
         "10:00–12:00", "22:00–00:00"]
 
 
 def test_ampm_no_question_when_flag_false(now15):
     t = {"date": "2026-12-10", "time_start": "09:00", "time_end": "11:00"}
-    assert h._ampm_question(t, {"time_ampm_ambiguous": False}, "ru") is None
+    assert h._ampm_question(t, {"time_ampm_ambiguous": False, "time_start": "09:00"}, "ru",
+                            "2026-12-10") is None
     assert t["time_start"] == "09:00"
 
 
 def test_ampm_no_question_when_one_candidate(monkeypatch):
     monkeypatch.setattr(flow, "now_almaty", lambda: at(14, 30))
     t = {"date": "2026-12-09", "time_start": "22:00", "time_end": None}
-    assert h._ampm_question(t, {"time_ampm_ambiguous": True}, "ru") is None
+    assert h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "22:00"}, "ru",
+                            "2026-12-09") is None
     assert t["time_start"] == "22:00"
 
 
@@ -97,7 +101,8 @@ def test_handle_asks_ampm_and_stores_no_times(monkeypatch, now15):
                         lambda d: {"date": None, "time_start": None, "time_end": None,
                                    "players": 10})
     saved = {}
-    monkeypatch.setattr(h.draft_handler, "update_draft_in_db", lambda i, m: saved.update(m))
+    monkeypatch.setattr(h.draft_handler, "update_draft_in_db",
+                        lambda i, m, **kw: saved.update(m, **kw))
     monkeypatch.setattr(h, "_evaluate_and_respond", lambda m: pytest.fail("must ask first"))
     extracted = {"date": "2026-12-10", "time_start": "09:00", "time_end": None,
                  "duration_minutes": 120, "time_ampm_ambiguous": True, "field": None,
@@ -106,3 +111,79 @@ def test_handle_asks_ampm_and_stores_no_times(monkeypatch, now15):
     assert _titles(reply) == ["09:00–11:00", "21:00–23:00"]
     assert saved["date"] == "2026-12-10" and saved["players"] == 10
     assert saved["time_start"] is None and saved["time_end"] is None
+
+
+def test_ampm_one_candidate_is_applied(monkeypatch):
+    monkeypatch.setattr(flow, "now_almaty", lambda: at(14, 30))
+    t = {"date": "2026-12-09", "time_start": "10:00", "time_end": "12:00"}
+    assert h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "10:00"}, "ru",
+                            "2026-12-09") is None
+    assert (t["date"], t["time_start"], t["time_end"]) == ("2026-12-09", "22:00", "23:59")
+
+
+def test_ampm_no_question_without_time_in_message(now15):
+    t = {"date": "2026-12-10", "time_start": "09:00", "time_end": "11:00"}
+    assert h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": None,
+                                "time_end": None}, "ru", "2026-12-10") is None
+    assert t["time_start"] == "09:00" and t["time_end"] == "11:00"
+
+
+def _new_draft(monkeypatch, extracted, text):
+    monkeypatch.setattr(booking_repo, "get_existing_draft", lambda phone: None)
+    got = {}
+
+    def fake_create(**kw):
+        got.update(kw)
+        return {"data": {"booking_id": 1}}
+
+    monkeypatch.setattr(flow.postgres, "create_draft", fake_create)
+    monkeypatch.setattr(h, "_evaluate_and_respond", lambda m: "ok")
+    return h.handle(extracted, "c", text, "7000"), got
+
+
+def test_handle_new_draft_asks_ampm(monkeypatch, now15):
+    extracted = {"date": "2026-12-10", "time_start": "08:00", "time_end": "10:00",
+                 "duration_minutes": None, "time_ampm_ambiguous": True, "field": None,
+                 "players": None, "customer_name": None}
+    reply, got = _new_draft(monkeypatch, extracted, "завтра с 8 до 10")
+    assert _titles(reply) == ["08:00–10:00", "20:00–22:00"]
+    assert "time_start" not in got and "time_end" not in got and got["date"] == "2026-12-10"
+
+
+def test_handle_tonight_hour_does_not_ask(monkeypatch):
+    monkeypatch.setattr(flow, "now_almaty", lambda: at(22))
+    extracted = {"date": "2026-12-09", "time_start": "03:00", "time_end": None,
+                 "duration_minutes": None, "time_ampm_ambiguous": True, "field": None,
+                 "players": None, "customer_name": None}
+    reply, got = _new_draft(monkeypatch, extracted, "сегодня в 3")
+    assert reply == "ok"
+    assert (got["date"], got["time_start"]) == ("2026-12-10", "03:00")
+
+
+def test_ampm_question_clears_stored_times(monkeypatch, now15):
+    from handlers.base_classes import base_draft_handler
+    monkeypatch.setattr(booking_repo, "get_existing_draft", lambda phone: {"id": 7})
+    monkeypatch.setattr(h.helper, "is_ready_for_confirm", lambda d: False)
+    monkeypatch.setattr(h.helper, "draft_to_data",
+                        lambda d: {"date": "2026-12-10", "time_start": "18:00",
+                                   "time_end": "20:00"})
+    calls = []
+    monkeypatch.setattr(base_draft_handler.postgres, "update_draft",
+                        lambda bot, i, **kw: calls.append(kw))
+    extracted = {"date": None, "time_start": "09:00", "time_end": "11:00",
+                 "duration_minutes": None, "time_ampm_ambiguous": True, "field": None,
+                 "players": None, "customer_name": None}
+    reply = h.handle(extracted, "c", "давайте с 9 до 11", "7000")
+    assert _titles(reply) == ["09:00–11:00", "21:00–23:00"]
+    assert calls[-1]["time_start"] is None and calls[-1]["time_end"] is None
+    assert calls[-1]["date"] == "2026-12-10"
+
+
+def test_ampm_question_keeps_client_date_when_night_reading_shifted(monkeypatch):
+    # 10:00, «сегодня в 3»: _resolve_times moved 03:00 to tomorrow, but 15:00 today
+    # is also bookable — ask, and keep the date the client gave
+    monkeypatch.setattr(flow, "now_almaty", lambda: at(10))
+    t = {"date": "2026-12-10", "time_start": "03:00", "time_end": None}
+    reply = h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "03:00"}, "ru",
+                             "2026-12-09")
+    assert _titles(reply) == ["03:00", "15:00"] and t["date"] == "2026-12-09"

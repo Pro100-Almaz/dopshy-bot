@@ -312,7 +312,8 @@
   "expect": {
    "date": "2026-12-10",
    "time_start": "19:00",
-   "time_end": "21:00"
+   "time_end": "21:00",
+   "time_ampm_ambiguous": false
   }
  },
  {
@@ -531,6 +532,26 @@
    "time_ampm_ambiguous": false,
    "time_start": "07:00",
    "time_end": "08:00"
+  }
+ },
+ {
+  "id": "ampm_ru_bare_range",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра с 8 до 10",
+  "expect": {
+   "time_ampm_ambiguous": true
+  }
+ },
+ {
+  "id": "ampm_ru_bare_range_evening",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра с 8 до 10 вечера",
+  "expect": {
+   "time_ampm_ambiguous": false,
+   "time_start": "20:00",
+   "time_end": "22:00"
   }
  }
 ]

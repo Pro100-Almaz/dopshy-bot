@@ -332,21 +332,26 @@ class LlmBookingFlowHandler:
             current_data = self.helper.draft_to_data(draft)
             current_data["lang"] = lang
             merged = self.helper.merge_data(current_data, data)
+            client_date = merged.get("date")  # before the night shift in _resolve_times
             self._resolve_times(merged, data, user_message)
-            ampm_q = self._ampm_question(merged, data, lang)
+            ampm_q = self._ampm_question(merged, data, lang, client_date)
 
             if merged.get("format") and not merged.get("field"):
                 merged["field"] = self._resolve_field_id(
                     merged["format"], merged,
                 )
 
-            self.draft_handler.update_draft_in_db(draft["id"], merged)
+            if ampm_q:  # the question means no time is chosen: drop stored ones too
+                self.draft_handler.update_draft_in_db(draft["id"], merged, clear_times=True)
+            else:
+                self.draft_handler.update_draft_in_db(draft["id"], merged)
             reply = ampm_q or self._evaluate_and_respond(merged)
             return self._with_platform_link(reply, merged, chat_id, phone, user_message)
 
         # Create a new draft with whatever data was extracted
+        client_date = data.get("date")  # before the night shift in _resolve_times
         self._resolve_times(data, data, user_message)
-        ampm_q = self._ampm_question(data, data, lang)
+        ampm_q = self._ampm_question(data, data, lang, client_date)
         if data.get("format") and not explicit_field:
             # end may only be known now; re-resolve so availability uses final times/date
             data["field"] = self._resolve_field_id(data["format"], data)
@@ -378,18 +383,33 @@ class LlmBookingFlowHandler:
         reply = ampm_q or self._evaluate_and_respond(data)
         return self._with_platform_link(reply, data, chat_id, phone, user_message)
 
-    def _ampm_question(self, target: dict, extracted: dict, lang: str) -> str | None:
-        """Ask «утро или вечер?» when the extractor saw a bare 1–12 hour and both
-        readings are still bookable. Clears the times so none is stored; the
-        tapped button («21:00–23:00») comes back as an explicit range."""
+    def _ampm_question(self, target: dict, extracted: dict, lang: str,
+                       client_date: str | None) -> str | None:
+        """Ask «утро или вечер?» when this message names a bare 1–12 hour and both
+        readings are still bookable; clear the times so none is stored (the tapped
+        button «21:00–23:00» comes back as an explicit range). One bookable reading
+        is applied directly. `client_date` is the date before the night shift, so
+        ampm_candidates applies that rule itself to each reading."""
         if not extracted.get("time_ampm_ambiguous"):
             return None
-        options = ampm_candidates(target.get("date"), target.get("time_start"),
-                                  target.get("time_end"), now_almaty())
+        if not (extracted.get("time_start") or extracted.get("time_end")):
+            return None  # no time in this message: never re-ask about stored times
+        ts, te = target.get("time_start"), target.get("time_end")
+        if ts and 13 <= int(ts[:2]) <= 23:
+            # the extractor already picked the evening reading of a bare hour
+            ts, te = f"{int(ts[:2]) - 12:02d}{ts[2:5]}", te and f"{(int(te[:2]) - 12) % 24:02d}{te[2:5]}"
+        now = now_almaty()
+        options = ampm_candidates(client_date, ts, te, now)
+        if len(options) == 1:
+            ts, te = options[0]
+            target["date"] = resolve_booking_times(client_date, ts, te, None, now)[0]
+            target["time_start"], target["time_end"] = ts, te
+            return None
         if len(options) != 2:
             return None
+        target["date"] = client_date
         target["time_start"] = target["time_end"] = None
-        titles = [f"{ts}–{display_end_time(te)}" if te else ts for ts, te in options]
+        titles = [f"{s}–{display_end_time(e)}" if e else s for s, e in options]
         return self.buttons.get_buttons(T["ask_ampm"][lang], titles)
 
     def _with_platform_link(self, reply: str, data: dict, chat_id: str, phone: str,
