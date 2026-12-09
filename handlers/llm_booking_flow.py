@@ -18,7 +18,7 @@ Seven checking rules (see _evaluate_and_respond):
   3. field only           → dates and time ranges for that field
   4. date+time+field      → is this specific slot free?
   5. date+time            → which fields are available?
-  6. one of start/end     → ask user to provide both
+  6. one of start/end     → ask for the missing one (echoing the known one)
   7. name / players       → basic validation
 """
 
@@ -50,7 +50,9 @@ from utils import (
     is_valid_date_str,
     is_valid_time_str,
     normalize_end_time,
+    now_almaty,
     parse_player_count,
+    resolve_booking_times,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,8 +61,8 @@ logger = logging.getLogger(__name__)
 T = {
     "ask_date":             {"ru": "📅 На какую дату хотите забронировать?",
                              "kk": "📅 Қай күнге брондағыңыз келеді?"},
-    "ask_time":             {"ru": "⏰ Укажите время (напр. *18:00 - 20:00*)",
-                             "kk": "⏰ Уақытты жазыңыз (мыс. *18:00 - 20:00*)"},
+    "ask_time":             {"ru": "⏰ Укажите время (напр. *18:00 - 20:00* или *в 18:00 на 2 часа*)",
+                             "kk": "⏰ Уақытты жазыңыз (мыс. *18:00 - 20:00* немесе *18:00-де 2 сағатқа*)"},
     "ask_field":            {"ru": "⚽ Выберите размер поля:",
                              "kk": "⚽ Алаң өлшемін таңдаңыз:"},
     "ask_players":          {"ru": "👥 Сколько игроков будет?",
@@ -77,10 +79,12 @@ T = {
                              "kk": "Қолжетімді күндер:"},
     "slots_header":         {"ru": "📅 {date} — свободные слоты:",
                              "kk": "📅 {date} — бос слоттар:"},
-    "write_time":           {"ru": "⏰ Укажите время (напр. *18:00 - 20:00*)",
-                             "kk": "⏰ Уақытты жазыңыз (мыс. *18:00 - 20:00*)"},
-    "provide_both_times":   {"ru": "Укажите время начала и окончания.\nНапр.: *18:00 - 20:00*",
-                             "kk": "Басталу-аяқталу уақытын жазыңыз.\nМыс.: *18:00 - 20:00*"},
+    "write_time":           {"ru": "⏰ Укажите время (напр. *18:00 - 20:00* или *в 18:00 на 2 часа*)",
+                             "kk": "⏰ Уақытты жазыңыз (мыс. *18:00 - 20:00* немесе *18:00-де 2 сағатқа*)"},
+    "ask_end_time":         {"ru": "⏰ Начало в {ts}. До скольки или на сколько часов бронируем?\nНапр.: *до 21:00* или *на 2 часа*",
+                             "kk": "⏰ Басталуы {ts}. Қай уақытқа дейін немесе неше сағатқа брондаймыз?\nМыс.: *21:00-ге дейін* немесе *2 сағатқа*"},
+    "ask_start_time":       {"ru": "⏰ До {te}. Во сколько начало?",
+                             "kk": "⏰ {te}-ге дейін. Нешеде басталады?"},
     "time_equal":           {"ru": "Время окончания должно быть позже начала.\nНапр.: *18:00 - 20:00*",
                              "kk": "Аяқталу уақыты басталудан кейін болуы керек.\nМыс.: *18:00 - 20:00*"},
     "format_not_found":     {"ru": "Формат \"{fmt}\" не найден. Доступные: {available}",
@@ -320,6 +324,7 @@ class LlmBookingFlowHandler:
             current_data = self.helper.draft_to_data(draft)
             current_data["lang"] = lang
             merged = self.helper.merge_data(current_data, data)
+            self._resolve_times(merged, data)
 
             if merged.get("format") and not merged.get("field"):
                 merged["field"] = self._resolve_field_id(
@@ -330,6 +335,7 @@ class LlmBookingFlowHandler:
             return self._with_platform_link(self._evaluate_and_respond(merged), merged, chat_id, phone, user_message)
 
         # Create a new draft with whatever data was extracted
+        self._resolve_times(data, data)
         client_token = str(uuid.uuid4())
 
         create_kwargs: dict = {"phone": phone, "client_token": client_token}
@@ -396,6 +402,17 @@ class LlmBookingFlowHandler:
         except Exception:  # noqa: BLE001
             logger.exception("[LLM_FLOW] platform link failed — continuing without it")
             return reply
+
+    @staticmethod
+    def _resolve_times(target: dict, extracted: dict) -> None:
+        """Fill the missing time from a stated duration and apply the night date shift."""
+        dur = extracted.get("duration_minutes")
+        if dur and 30 <= dur <= 720 and not extracted.get("time_end"):
+            target["time_end"] = None  # fresh duration beats a stale end
+        target["date"], target["time_start"], target["time_end"] = resolve_booking_times(
+            target.get("date"), target.get("time_start"), target.get("time_end"),
+            dur, now_almaty(),
+        )
 
     @staticmethod
     def _resolve_field_id(format_str: str, data: dict) -> int | None:
@@ -542,7 +559,9 @@ class LlmBookingFlowHandler:
 
         # ── Rule 6: only one of start/end provided → ask for both ──
         if has_ts != has_te:
-            return self.asker.localize(lang, "provide_both_times")
+            if has_ts:
+                return self.asker.localize(lang, "ask_end_time", ts=data["time_start"])
+            return self.asker.localize(lang, "ask_start_time", te=data["time_end"])
 
         has_time = has_ts and has_te
 
