@@ -19,7 +19,8 @@ def download_media(channel: OutboundChannel, media:WhatsAppMedia) -> bytes | Non
         # The console only sends text; there is no real media to fetch.
         return None
     bot_config = config.get_bot_config(channel.phone_number_id)
-    if not bot_config or not media.id:
+    # Meta fetches by media id; YCloud by the inbound link (id may be absent).
+    if not bot_config or not (media.id if channel.provider == "meta" else media.link):
         return None
     if channel.provider == "meta":
         headers = {"Authorization": f"Bearer {bot_config['access_token']}"}
@@ -29,9 +30,9 @@ def download_media(channel: OutboundChannel, media:WhatsAppMedia) -> bytes | Non
             url = meta.json().get("url")
             if not url:
                 return None
-            media = requests.get(url, headers=headers, timeout=30)
-            media.raise_for_status()
-            return media.content
+            response = requests.get(url, headers=headers, timeout=30)
+            response.raise_for_status()
+            return response.content
         except Exception as exc:
             logger.error("Media download failed for %s: %s", media.id, exc)
             return None
@@ -45,7 +46,7 @@ def download_media(channel: OutboundChannel, media:WhatsAppMedia) -> bytes | Non
             response.raise_for_status()
             return response.content
         except Exception as exc:
-            logger.error("Media download failed for %s: %s", media.id, exc)
+            logger.error("Media download failed for %s: %s", media.id or media.link, exc)
             return None
 
 

@@ -45,6 +45,9 @@ def parse_meta(raw: dict) -> IncomingWhatsAppMessage:
                 mime_type=msg['document']['mime_type'],
                 filename=msg['document']["filename"],
             )
+        elif msg_type == 'audio':
+            # Voice notes are type "audio" with audio.voice = true.
+            media = WhatsAppMedia(id=msg['audio']['id'], mime_type=msg['audio'].get('mime_type'))
 
         interactive = None
         if msg_type == 'button':

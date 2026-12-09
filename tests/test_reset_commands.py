@@ -71,7 +71,7 @@ def test_document_messages_do_not_trigger_receipt_reader_when_disabled(monkeypat
     message_handler.handle_incoming_message(_document_payload())
 
     assert ("read", "wa-msg-1") in calls
-    assert any(call[0] == "send" and "только текст" in call[2] for call in calls)
+    assert any(call[0] == "send" and call[2] == message_handler._NON_TEXT_REPLY for call in calls)
 
 
 def test_academy_reset_cancels_existing_trial_draft(monkeypatch):
@@ -178,10 +178,10 @@ def test_academy_stays_silent_on_receipts_and_media(monkeypatch, msg_type, recei
     assert calls == []
 
 
-@pytest.mark.parametrize("msg_type", ["audio", "video"])
-def test_academy_asks_to_write_instead_of_voice_or_video(monkeypatch, msg_type):
-    calls = _academy_non_text(monkeypatch, msg_type)
+def test_academy_asks_to_write_instead_of_video(monkeypatch):
+    # Voice notes are transcribed (tests/test_voice_notes.py); video is not.
+    calls = _academy_non_text(monkeypatch, "video")
 
     assert ("read", "wa-msg-1") in calls
     sends = [call for call in calls if call[0] == "send"]
-    assert sends == [("send", "+77001112233", message_handler._ACADEMY_VOICE_VIDEO_REPLY)]
+    assert sends == [("send", "+77001112233", message_handler._ACADEMY_VIDEO_REPLY)]

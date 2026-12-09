@@ -18,6 +18,20 @@ from chat.tools.academy_tools import (
 
 logger = logging.getLogger(__name__)
 
+_AUDIO_EXT = {"ogg": "ogg", "mpeg": "mp3", "mp4": "m4a", "aac": "aac", "amr": "amr",
+              "wav": "wav", "x-wav": "wav", "webm": "webm"}
+
+
+def transcribe_audio(audio: bytes, mime_type: str | None = "audio/ogg") -> str:
+    """Speech-to-text for WhatsApp audio messages. Auto-detects RU/KZ."""
+    mime = (mime_type or "audio/ogg").split(";")[0].strip().lower()
+    ext = _AUDIO_EXT.get(mime.split("/")[-1], "ogg")
+    result = _client.audio.transcriptions.create(
+        model=config.TRANSCRIBE_MODEL,
+        file=(f"voice.{ext}", audio, mime),
+    )
+    return result.text.strip()
+
 
 def get_ai_response(
         phone_number_id: str,

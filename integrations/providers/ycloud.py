@@ -42,6 +42,13 @@ def parser_ycloud(raw: dict) -> IncomingWhatsAppMessage:
                 filename=document.get('filename'),
                 link=document.get("link"),
             )
+        elif msg_type == 'audio':
+            audio = message['audio']
+            media = WhatsAppMedia(
+                id=audio.get("id"),
+                mime_type=audio.get('mime_type'),
+                link=audio.get("link"),
+            )
 
         # Interactive replies (button / list taps). YCloud mirrors Meta's message
         # object but has been observed to use either snake_case (button_reply) or

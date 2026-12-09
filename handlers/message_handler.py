@@ -11,7 +11,7 @@ import requests
 from chat.system_prompts.academy_rules import ACADEMY_ADMIN_PHONES
 
 from chat.conversation import append_message, get_history, clear_history
-from chat.llm import get_ai_response, route_incoming_message, route_trial_message
+from chat.llm import get_ai_response, route_incoming_message, route_trial_message, transcribe_audio
 from handlers.extractor import extract_booking_details
 from handlers.payment.pricing import process_field_prices, fmt_price
 from handlers.questions import check_slots
@@ -173,15 +173,39 @@ _LOCATION_MESSAGE = (
     "2GIS сілтемесі: https://2gis.kz/astana/geo/70000001074875383\n"
 )
 
-# WhatsApp sends voice notes as "audio"; round video notes arrive as "video".
-_ACADEMY_VOICE_VIDEO_TYPES = {"audio", "voice", "video"}
-_ACADEMY_VOICE_VIDEO_REPLY = (
-    "Кешіріңіз, дауыстық және бейне хабарламаларды тыңдай алмаймын 🙏 "
-    "Сұрағыңызды мәтінмен жазып жіберсеңіз, бірден жауап беремін.\n\n"
-    "–––\n\n"
-    "Извините, я не могу прослушать голосовые и видеосообщения 🙏 "
-    "Напишите, пожалуйста, ваш вопрос текстом — я сразу отвечу."
+# WhatsApp sends voice notes as "audio" (transcribed and handled as text);
+# round video notes arrive as "video".
+_VOICE_TYPES = {"audio", "voice"}
+_VOICE_FAILED_REPLY = (
+    "Не удалось распознать голосовое сообщение, напишите, пожалуйста, текстом. / "
+    "Дауыстық хабарламаны тану мүмкін болмады, мәтінмен жазыңызшы."
 )
+_ACADEMY_VIDEO_REPLY = (
+    "Кешіріңіз, бейне хабарламаларды көре алмаймын 🙏 Сұрағыңызды мәтінмен жазыңыз "
+    "немесе дауыстық хабарлама жіберіңіз — бірден жауап беремін.\n\n"
+    "–––\n\n"
+    "Извините, я не могу посмотреть видеосообщения 🙏 Напишите, пожалуйста, вопрос "
+    "текстом или отправьте голосовое — я сразу отвечу."
+)
+_NON_TEXT_REPLY = (
+    "Извините, я понимаю только текстовые и голосовые сообщения. Напишите, пожалуйста, "
+    "текстом или отправьте голосовое. / Кешіріңіз, мен тек мәтіндік және дауыстық "
+    "хабарламаларды түсінемін. Мәтінмен жазыңыз немесе дауыстық хабарлама жіберіңіз."
+)
+
+
+def _transcribe_voice(channel: OutboundChannel, media: WhatsAppMedia | None) -> str | None:
+    """Download and transcribe a voice note; None when either step fails."""
+    if not media:
+        return None
+    audio = download_media(channel, media)
+    if not audio:
+        return None
+    try:
+        return transcribe_audio(audio, media.mime_type).strip() or None
+    except Exception:
+        logger.exception("[VOICE] Transcription failed")
+        return None
 
 _ACADEMY_UNCLEAR_REPLY = {
     "kk": "Күте тұрыңыз, сізбен мектеп әкімшісі байланысады.",
@@ -494,12 +518,26 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                         sender_id, bot_config["name"])
             return
 
+        # Voice notes (all bots): transcribe, then handle exactly as typed text.
+        text = payload.text
+        marked_read = False
+        if msg_type in _VOICE_TYPES:
+            if message_id:
+                mark_as_read(channel, message_id)
+                marked_read = True
+            text = _transcribe_voice(channel, payload.media)
+            if not text:
+                send_text_message(channel, sender_id, _VOICE_FAILED_REPLY)
+                return
+            logger.info("[VOICE] Transcribed from %s: %.80s", sender_id, text)
+            msg_type = "text"
+
         if is_academy and msg_type not in ("text", "interactive"):
-            # Voice and video notes get a polite "please write instead".
-            if msg_type in _ACADEMY_VOICE_VIDEO_TYPES:
+            # Video notes get a polite "please write or send a voice note".
+            if msg_type == "video":
                 if message_id:
                     mark_as_read(channel, message_id)
-                send_text_message(channel, sender_id, _ACADEMY_VOICE_VIDEO_REPLY)
+                send_text_message(channel, sender_id, _ACADEMY_VIDEO_REPLY)
                 return
             # Receipts, photos, files, reactions: no reply, and left unread so
             # the school admin notices and handles them manually.
@@ -508,7 +546,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             return
 
         # Mark as read immediately
-        if message_id:
+        if message_id and not marked_read:
             mark_as_read(channel, message_id)
 
         # Document = payment receipt — confirm the booking.
@@ -520,12 +558,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
 
         # Only handle text messages
         if msg_type not in ["text", "interactive"]:
-            send_text_message(
-                channel,
-                sender_id,
-                "Извините, я ассистент-бот и могу распознавать только текст, не могли бы вы отправлять только текстовые сообщения, пожалуйста. "
-                "/ Кешіріңіз, мен бот-ассистентпін, тек қана мәтіндік хабарламаны оқи аламын. Өтініш, мәтіндік хабарлама жіберіңіз.",
-            )
+            send_text_message(channel, sender_id, _NON_TEXT_REPLY)
             return
 
         user_text = ""
@@ -535,7 +568,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             user_text = str(payload.interactive.button_reply.title)
 
         if msg_type == "text":
-            user_text = str(payload.text)
+            user_text = str(text)
 
         # Determine chat context key.
         # For group messages Meta Cloud API includes a "context" object; we use
