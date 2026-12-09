@@ -194,12 +194,17 @@ _NON_TEXT_REPLY = (
 )
 
 
-def _transcribe_voice(channel: OutboundChannel, media: WhatsAppMedia | None) -> str | None:
-    """Download and transcribe a voice note; None when either step fails."""
+def _transcribe_voice(channel: OutboundChannel, media: WhatsAppMedia | None,
+                      sender_id: str = "") -> str | None:
+    """Download and transcribe a voice note; None when either step fails or the
+    note is over config.VOICE_MAX_BYTES."""
     if not media:
         return None
     audio = download_media(channel, media)
     if not audio:
+        return None
+    if len(audio) > config.VOICE_MAX_BYTES:
+        logger.warning("[VOICE] too large from %s: %d bytes", sender_id, len(audio))
         return None
     try:
         return transcribe_audio(audio, media.mime_type).strip() or None
@@ -525,7 +530,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             if message_id:
                 mark_as_read(channel, message_id)
                 marked_read = True
-            text = _transcribe_voice(channel, payload.media)
+            text = _transcribe_voice(channel, payload.media, sender_id)
             if not text:
                 send_text_message(channel, sender_id, _VOICE_FAILED_REPLY)
                 return

@@ -12,6 +12,8 @@ EXTRACTOR_MODEL: str = "gpt-5.5"
 INTENT_MODEL: str = "gpt-5.5"
 EMBEDDING_MODEL: str = "text-embedding-3-small"
 TRANSCRIBE_MODEL: str = "gpt-4o-transcribe"
+# Larger voice notes are not sent for transcription (cost / upload limit).
+VOICE_MAX_BYTES: int = int(os.getenv("VOICE_MAX_BYTES", "3000000"))
 
 # A network blip on the embeddings call used to hang RAG retrieval
 # indefinitely (no timeout), silently blocking the whole reply pipeline.

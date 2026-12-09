@@ -198,6 +198,15 @@ def test_voice_failure_sends_fallback(monkeypatch, bot_name, audio, transcript):
     assert not any(c[0] == "route" for c in calls)
 
 
+def test_oversized_voice_is_not_transcribed(monkeypatch):
+    calls = _setup(monkeypatch, "dopsy_bot", audio=b"x" * 11)
+    monkeypatch.setattr(message_handler.config, "VOICE_MAX_BYTES", 10)
+    message_handler.handle_incoming_message(_payload())
+
+    assert _sends(calls) == [message_handler._VOICE_FAILED_REPLY]
+    assert not any(c[0] in ("transcribe", "route") for c in calls)
+
+
 def test_academy_video_still_gets_reply(monkeypatch):
     calls = _setup(monkeypatch, "dopsy_fs_school")
     message_handler.handle_incoming_message(_payload("video"))
