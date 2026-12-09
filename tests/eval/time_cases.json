@@ -553,5 +553,53 @@
    "time_start": "20:00",
    "time_end": "22:00"
   }
+ },
+ {
+  "id": "ampm_name_after_question",
+  "now": "2026-12-09T15:00",
+  "history": [
+   {
+    "role": "user",
+    "content": "завтра в 9"
+   },
+   {
+    "role": "assistant",
+    "content": "⏰ Уточните, пожалуйста: утро или вечер?"
+   }
+  ],
+  "text": "Алмаз",
+  "expect": {
+   "time_ampm_ambiguous": false
+  }
+ },
+ {
+  "id": "ampm_morning_button_reply",
+  "now": "2026-12-09T15:00",
+  "history": [
+   {
+    "role": "user",
+    "content": "завтра в 9"
+   },
+   {
+    "role": "assistant",
+    "content": "⏰ Уточните, пожалуйста: утро или вечер?"
+   }
+  ],
+  "text": "09:00–11:00",
+  "expect": {
+   "time_ampm_ambiguous": false,
+   "time_start": "09:00",
+   "time_end": "11:00"
+  }
+ },
+ {
+  "id": "ampm_ru_12_is_noon",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра в 12",
+  "expect": {
+   "time_ampm_ambiguous": false,
+   "time_start": "12:00"
+  }
  }
 ]
