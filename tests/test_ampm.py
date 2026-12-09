@@ -61,7 +61,7 @@ def _titles(reply):
 def test_ampm_question_two_buttons(now15):
     t = {"date": "2026-12-10", "time_start": "09:00", "time_end": "11:00"}
     reply = h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "09:00"}, "ru",
-                             "2026-12-10")
+                             "2026-12-10", "завтра с 9 до 11")
     assert "утро или вечер" in json.loads(reply)["body"]["text"]
     assert _titles(reply) == ["09:00–11:00", "21:00–23:00"]
     assert t["time_start"] is None and t["time_end"] is None
@@ -70,7 +70,7 @@ def test_ampm_question_two_buttons(now15):
 def test_ampm_question_midnight_title(now15):
     t = {"date": "2026-12-10", "time_start": "10:00", "time_end": "12:00"}
     assert _titles(h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "10:00"},
-                                    "kk", "2026-12-10")) == [
+                                    "kk", "2026-12-10", "ертең 10-нан 12-ге")) == [
         "10:00–12:00", "22:00–00:00"]
 
 
@@ -117,7 +117,7 @@ def test_ampm_one_candidate_is_applied(monkeypatch):
     monkeypatch.setattr(flow, "now_almaty", lambda: at(14, 30))
     t = {"date": "2026-12-09", "time_start": "10:00", "time_end": "12:00"}
     assert h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "10:00"}, "ru",
-                            "2026-12-09") is None
+                            "2026-12-09", "сегодня с 10 до 12") is None
     assert (t["date"], t["time_start"], t["time_end"]) == ("2026-12-09", "22:00", "23:59")
 
 
@@ -185,7 +185,7 @@ def test_ampm_question_keeps_client_date_when_night_reading_shifted(monkeypatch)
     monkeypatch.setattr(flow, "now_almaty", lambda: at(10))
     t = {"date": "2026-12-10", "time_start": "03:00", "time_end": None}
     reply = h._ampm_question(t, {"time_ampm_ambiguous": True, "time_start": "03:00"}, "ru",
-                             "2026-12-09")
+                             "2026-12-09", "сегодня в 3")
     assert _titles(reply) == ["03:00", "15:00"] and t["date"] == "2026-12-09"
 
 
@@ -210,3 +210,31 @@ def test_ampm_asks_when_extractor_picked_evening_for_bare_hour(now15):
     t = {"date": "2026-12-10", "time_start": "21:00", "time_end": None}
     reply = h._ampm_question(t, _flagged("21:00"), "kk", "2026-12-10", "ертең сағат 9-да")
     assert _titles(reply) == ["09:00", "21:00"]
+
+
+@pytest.mark.parametrize("text", ["Алмаз", "10 человек"])
+def test_ampm_no_question_for_history_hour(now15, text):
+    t = {"date": "2026-12-10", "time_start": "09:00", "time_end": None}
+    assert h._ampm_question(t, _flagged("09:00"), "ru", "2026-12-10", text) is None
+    assert t["time_start"] == "09:00"
+
+
+def test_ampm_asks_for_bare_hour_in_message(now15):
+    t = {"date": "2026-12-10", "time_start": "09:00", "time_end": None}
+    assert _titles(h._ampm_question(t, _flagged("09:00"), "ru", "2026-12-10",
+                                    "завтра в 9")) == ["09:00", "21:00"]
+
+
+@pytest.mark.parametrize("text,ts,te", [("09:00–11:00", "09:00", "11:00"),
+                                        ("Начать 09:30–11:30", "09:30", "11:30"),
+                                        ("08:00", "08:00", None)])
+def test_ampm_no_question_for_zero_padded_hour(now15, text, ts, te):
+    t = {"date": "2026-12-10", "time_start": ts, "time_end": te}
+    assert h._ampm_question(t, _flagged(ts, te), "ru", "2026-12-10", text) is None
+    assert t["time_start"] == ts
+
+
+def test_ampm_flag_string_false_is_not_ambiguous(now15):
+    t = {"date": "2026-12-10", "time_start": "09:00", "time_end": None}
+    flagged = {"time_ampm_ambiguous": "false", "time_start": "09:00"}
+    assert h._ampm_question(t, flagged, "ru", "2026-12-10", "завтра в 9") is None

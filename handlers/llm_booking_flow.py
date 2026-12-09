@@ -385,12 +385,12 @@ class LlmBookingFlowHandler:
 
     def _ampm_question(self, target: dict, extracted: dict, lang: str,
                        client_date: str | None, user_message: str = "") -> str | None:
-        """Ask «утро или вечер?» when this message names a bare 1–12 hour and both
+        """Ask «утро или вечер?» when this message names a bare 1–11 hour and both
         readings are still bookable; clear the times so none is stored (the tapped
         button «21:00–23:00» comes back as an explicit range). One bookable reading
         is applied directly. `client_date` is the date before the night shift, so
         ampm_candidates applies that rule itself to each reading."""
-        if not extracted.get("time_ampm_ambiguous"):
+        if extracted.get("time_ampm_ambiguous") is not True:
             return None
         if not (extracted.get("time_start") or extracted.get("time_end")):
             return None  # no time in this message: never re-ask about stored times
@@ -400,6 +400,12 @@ class LlmBookingFlowHandler:
                 return None  # the client wrote this hour in 24h form: never ask
             # the extractor already picked the evening reading of a bare hour
             ts, te = f"{int(ts[:2]) - 12:02d}{ts[2:5]}", te and f"{(int(te[:2]) - 12) % 24:02d}{te[2:5]}"
+        hour = int(ts[:2]) if ts else 0
+        if 1 <= hour <= 11:
+            if not re.search(rf"(?<!\d)0?{hour}(?!\d)", user_message):
+                return None  # the hour came from history, not this message: never re-ask
+            if re.search(rf"(?<!\d)0{hour}:\d\d", user_message):
+                return None  # «09:00», a tapped button: the client wrote the 24h form
         now = now_almaty()
         options = ampm_candidates(client_date, ts, te, now)
         if len(options) == 1:
