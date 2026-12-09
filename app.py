@@ -113,6 +113,7 @@ def _cancel_expired_bookings():
         from integrations.repo import booking_repo
         from integrations import booking_service
         from integrations.sheets import booking_sheets as sheets
+        from integrations.sweeper import cancel_expired_row
 
         # Bookings held for offer consent (awaiting_consent) the client never
         # answered: cancelled, and the client told (template outside 24h).
@@ -141,11 +142,7 @@ def _cancel_expired_bookings():
             [b["id"] for b in expired], reason="ttl_expired")
 
         for b in expired:
-            target = "unpaid" if b["state"] == "awaiting_payment" else "cancelled"
-            postgres.cancel_booking_trial(
-                config.BOT_CONFIGS[config.WHATSAPP_PHONE_NUMBER_ID_BOT_1]['name'], b["id"],
-                actor_type="system", reason="ttl_expired", target_state=target,
-            )
+            cancel_expired_row(b)
 
         # Only awaiting_payment expiries are user-facing (drafts never reserved a slot).
         to_notify = [b for b in expired if b["state"] == "awaiting_payment"]
