@@ -226,7 +226,9 @@ def test_ampm_asks_for_bare_hour_in_message(now15):
 
 @pytest.mark.parametrize("text,ts,te", [("09:00–11:00", "09:00", "11:00"),
                                         ("Начать 09:30–11:30", "09:30", "11:30"),
-                                        ("08:00", "08:00", None)])
+                                        ("08:00", "08:00", None),
+                                        ("10:00–12:00", "10:00", "12:00"),
+                                        ("11:00–13:00", "11:00", "13:00")])
 def test_ampm_no_question_for_zero_padded_hour(now15, text, ts, te):
     t = {"date": "2026-12-10", "time_start": ts, "time_end": te}
     assert h._ampm_question(t, _flagged(ts, te), "ru", "2026-12-10", text) is None

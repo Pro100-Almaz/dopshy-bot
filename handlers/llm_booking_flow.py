@@ -404,7 +404,7 @@ class LlmBookingFlowHandler:
         if 1 <= hour <= 11:
             if not re.search(rf"(?<!\d)0?{hour}(?!\d)", user_message):
                 return None  # the hour came from history, not this message: never re-ask
-            if re.search(rf"(?<!\d)0{hour}:\d\d", user_message):
+            if re.search(rf"(?<!\d){hour:02d}:\d\d", user_message):
                 return None  # «09:00», a tapped button: the client wrote the 24h form
         now = now_almaty()
         options = ampm_candidates(client_date, ts, te, now)

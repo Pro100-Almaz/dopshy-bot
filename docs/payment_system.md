@@ -32,8 +32,8 @@ draft → awaiting_payment → confirmed
 ```
 
 - `awaiting_payment` is entered via `booking_service.request_payment`, which
-  reserves the slot with a TTL (`config.BOOKING_SESSION_TTL`, default 1200s /
-  20 min).
+  reserves the slot with a TTL (`config.BOOKING_SESSION_TTL`, default 1800s /
+  30 min).
 - A scheduled job `_cancel_expired_bookings` (`app.py:88`) sweeps expired
   `awaiting_payment` rows, releasing the slot to `unpaid` and cancelling any
   still-open ApiPay invoice **before** releasing, so a client can't pay into a
