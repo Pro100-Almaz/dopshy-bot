@@ -1,0 +1,339 @@
+[
+ {
+  "id": "kz_start_only",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "брат ертенге 20:00 броньдап койш да",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "20:00",
+   "time_end": null
+  }
+ },
+ {
+  "id": "kz_dur_1h",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "19:30 5х5 1 сағатқа",
+  "expect": {
+   "time_start": "19:30",
+   "time_end": "20:30"
+  }
+ },
+ {
+  "id": "typo_dash_end",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "21:00-23-00",
+  "expect": {
+   "time_start": "21:00",
+   "time_end": "23:00"
+  }
+ },
+ {
+  "id": "typo_colon_sep",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "21:00:23:00? 5*5",
+  "expect": {
+   "time_start": "21:00",
+   "time_end": "23:00"
+  }
+ },
+ {
+  "id": "typo_000",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Бүгін  19:00-21:000",
+  "expect": {
+   "date": "2026-12-09",
+   "time_start": "19:00",
+   "time_end": "21:00"
+  }
+ },
+ {
+  "id": "typo_dot_midnight",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "22:00-00.00 сегодня",
+  "expect": {
+   "date": "2026-12-09",
+   "time_start": "22:00",
+   "time_end": "00:00"
+  }
+ },
+ {
+  "id": "ru_fri_1_5h",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "5х5 в пятницу в 21:00 на полтора часа",
+  "expect": {
+   "date": "2026-12-11",
+   "time_start": "21:00",
+   "time_end": "22:30"
+  }
+ },
+ {
+  "id": "ru_dur_2_30",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Так 5 на 5 давайте сегодня на 22:00 По времени  2:30 мин",
+  "expect": {
+   "date": "2026-12-09",
+   "time_start": "22:00",
+   "time_end": "00:30"
+  }
+ },
+ {
+  "id": "ru_date_dur",
+  "now": "2026-08-30T12:00",
+  "history": [],
+  "text": "Хотел бы забронировать на 6 сентября 14:00 2 часа",
+  "expect": {
+   "date": "2026-09-06",
+   "time_start": "14:00",
+   "time_end": "16:00"
+  }
+ },
+ {
+  "id": "ru_date_start_only",
+  "now": "2026-08-30T12:00",
+  "history": [],
+  "text": "6 сентября на 13:00",
+  "expect": {
+   "date": "2026-09-06",
+   "time_start": "13:00",
+   "time_end": null
+  }
+ },
+ {
+  "id": "kz_dur_then_end",
+  "now": "2026-12-09T08:00",
+  "history": [
+   {
+    "role": "user",
+    "content": "Брат 1 жарым сағат ка"
+   },
+   {
+    "role": "assistant",
+    "content": "Укажите время начала и окончания."
+   }
+  ],
+  "text": "12 ге дейін",
+  "expect": {
+   "time_start": "10:30",
+   "time_end": "12:00"
+  }
+ },
+ {
+  "id": "time_then_date",
+  "now": "2026-07-25T12:00",
+  "history": [
+   {
+    "role": "user",
+    "content": "23:00-00:30 6 ға 6"
+   },
+   {
+    "role": "assistant",
+    "content": "📅 На какую дату хотите забронировать?"
+   }
+  ],
+  "text": "31/07/26",
+  "expect": {
+   "date": "2026-07-31",
+   "time_start": "23:00",
+   "time_end": "00:30"
+  }
+ },
+ {
+  "id": "kz_tonight_0300",
+  "now": "2026-12-09T22:00",
+  "history": [],
+  "text": "Бүгін 03:00-05:00",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "03:00",
+   "time_end": "05:00"
+  }
+ },
+ {
+  "id": "ru_tonight_1_3",
+  "now": "2026-12-09T22:00",
+  "history": [],
+  "text": "сегодня с 1 до 3 ночи",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "01:00",
+   "time_end": "03:00"
+  }
+ },
+ {
+  "id": "ru_tonight_dur",
+  "now": "2026-12-09T22:00",
+  "history": [],
+  "text": "сегодня в 3 ночи на 2 часа",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "03:00",
+   "time_end": "05:00"
+  }
+ },
+ {
+  "id": "kz_thu_fri_night",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Четвергтен Пятница караган туны, 23:30-01:00, 6х6 поле.",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "23:30",
+   "time_end": "01:00"
+  }
+ },
+ {
+  "id": "past_daytime_stays",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Бүгін сол 10:30-12:00 жазу керек болған",
+  "expect": {
+   "date": "2026-12-09",
+   "time_start": "10:30",
+   "time_end": "12:00"
+  }
+ },
+ {
+  "id": "thu_start_only",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Можем бронь поставить на четверг в 22:00 6х6 Поле",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "22:00",
+   "time_end": null
+  }
+ },
+ {
+  "id": "players_not_time",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Біз 10 адамбыз",
+  "expect": {
+   "time_start": null,
+   "time_end": null
+  }
+ },
+ {
+  "id": "sat_night_no_time",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Суббота куны, тунге карай? 2 сагатка 15 адам болып 3 коммандага ойнасак деп едык",
+  "expect": {
+   "date": "2026-12-12",
+   "time_start": null
+  }
+ },
+ {
+  "id": "ru_7pm_2h",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра в 7 вечера на 2 часа",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "19:00",
+   "time_end": "21:00"
+  }
+ },
+ {
+  "id": "ru_2h_from_18",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "на 2 часа с 18:00",
+  "expect": {
+   "time_start": "18:00",
+   "time_end": "20:00"
+  }
+ },
+ {
+  "id": "ru_19_1_5h",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "в 19 на полтора часа",
+  "expect": {
+   "time_start": "19:00",
+   "time_end": "20:30"
+  }
+ },
+ {
+  "id": "ru_approx_8_2h",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "на завтра вечер, часов в 8, на два часа",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "20:00",
+   "time_end": "22:00"
+  }
+ },
+ {
+  "id": "ru_19_2h",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "с 19:00 2 часа",
+  "expect": {
+   "time_start": "19:00",
+   "time_end": "21:00"
+  }
+ },
+ {
+  "id": "reg_range_words",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Завтра с 19 до 21",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "19:00",
+   "time_end": "21:00"
+  }
+ },
+ {
+  "id": "reg_dots",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "13.30-17",
+  "expect": {
+   "time_start": "13:30",
+   "time_end": "17:00"
+  }
+ },
+ {
+  "id": "reg_kz_range",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "Ертең 19-дан 21-ге дейін",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "19:00",
+   "time_end": "21:00"
+  }
+ },
+ {
+  "id": "reg_midnight_words",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "с 23 до часу ночи",
+  "expect": {
+   "time_start": "23:00",
+   "time_end": "01:00"
+  }
+ },
+ {
+  "id": "reg_compact",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра 1930-2100",
+  "expect": {
+   "date": "2026-12-10",
+   "time_start": "19:30",
+   "time_end": "21:00"
+  }
+ }
+]
