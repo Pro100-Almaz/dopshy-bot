@@ -1,6 +1,6 @@
 """Shared utility helpers for the Dopshy bot."""
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import re
 from zoneinfo import ZoneInfo
 
@@ -208,3 +208,39 @@ def is_past_booking_time(date_str: str, time_start_str: str | None = None) -> bo
         if ts <= now.time():
             return True
     return False
+
+
+NIGHT_CUTOFF = time(6, 0)
+
+
+def resolve_booking_times(
+    date_str: str | None,
+    time_start: str | None,
+    time_end: str | None,
+    duration_minutes: int | None,
+    now: datetime,
+) -> tuple[str | None, str | None, str | None]:
+    """Fill a missing end/start from a stated duration, and move a past
+    'tonight' start (before NIGHT_CUTOFF, said in the evening) to tomorrow."""
+    d = duration_minutes if isinstance(duration_minutes, int) and 30 <= duration_minutes <= 720 else None
+
+    def fmt(mins: int) -> str:
+        mins %= 1440
+        return f"{mins // 60:02d}:{mins % 60:02d}"
+
+    def parse(t: str) -> int:
+        h, m = t.split(":")
+        return int(h) * 60 + int(m)
+
+    if d:
+        if time_start and not time_end:
+            time_end = fmt(parse(time_start) + d)
+        elif time_end and not time_start:
+            time_start = fmt(parse(time_end) - d)
+
+    if date_str and time_start and date_str == now.date().isoformat():
+        ts = datetime.strptime(time_start[:5], "%H:%M").time()
+        if ts < NIGHT_CUTOFF and ts <= now.time() and now.time() >= NIGHT_CUTOFF:
+            date_str = (now.date() + timedelta(days=1)).isoformat()
+
+    return date_str, time_start, time_end
