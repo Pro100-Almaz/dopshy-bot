@@ -46,6 +46,8 @@ from integrations.booking import floor_time_to_30_minutes
 from integrations.repo import booking_repo, postgres
 from integrations.sheets.booking_sheets import refresh_all_bookings, refresh_week_sheet
 from utils import (
+    ampm_candidates,
+    display_end_time,
     is_past_booking_time,
     is_valid_date_str,
     is_valid_time_str,
@@ -81,6 +83,8 @@ T = {
                              "kk": "📅 {date} — бос слоттар:"},
     "write_time":           {"ru": "⏰ Укажите время (напр. *18:00 - 20:00* или *в 18:00 на 2 часа*)",
                              "kk": "⏰ Уақытты жазыңыз (мыс. *18:00 - 20:00* немесе *18:00-де 2 сағатқа*)"},
+    "ask_ampm":             {"ru": "⏰ Уточните, пожалуйста: утро или вечер?",
+                             "kk": "⏰ Нақтылаңызшы: таңертең бе, әлде кешке ме?"},
     "ask_end_time":         {"ru": "⏰ Начало в {ts}. До скольки или на сколько часов бронируем?\nНапр.: *до 21:00* или *на 2 часа*",
                              "kk": "⏰ Басталуы {ts}. Қай уақытқа дейін немесе неше сағатқа брондаймыз?\nМыс.: *21:00-ге дейін* немесе *2 сағатқа*"},
     "ask_start_time":       {"ru": "⏰ До {te}. Во сколько начало?",
@@ -329,6 +333,7 @@ class LlmBookingFlowHandler:
             current_data["lang"] = lang
             merged = self.helper.merge_data(current_data, data)
             self._resolve_times(merged, data, user_message)
+            ampm_q = self._ampm_question(merged, data, lang)
 
             if merged.get("format") and not merged.get("field"):
                 merged["field"] = self._resolve_field_id(
@@ -336,10 +341,12 @@ class LlmBookingFlowHandler:
                 )
 
             self.draft_handler.update_draft_in_db(draft["id"], merged)
-            return self._with_platform_link(self._evaluate_and_respond(merged), merged, chat_id, phone, user_message)
+            reply = ampm_q or self._evaluate_and_respond(merged)
+            return self._with_platform_link(reply, merged, chat_id, phone, user_message)
 
         # Create a new draft with whatever data was extracted
         self._resolve_times(data, data, user_message)
+        ampm_q = self._ampm_question(data, data, lang)
         if data.get("format") and not explicit_field:
             # end may only be known now; re-resolve so availability uses final times/date
             data["field"] = self._resolve_field_id(data["format"], data)
@@ -368,7 +375,22 @@ class LlmBookingFlowHandler:
             "lang": lang,
         }
 
-        return self._with_platform_link(self._evaluate_and_respond(data), data, chat_id, phone, user_message)
+        reply = ampm_q or self._evaluate_and_respond(data)
+        return self._with_platform_link(reply, data, chat_id, phone, user_message)
+
+    def _ampm_question(self, target: dict, extracted: dict, lang: str) -> str | None:
+        """Ask «утро или вечер?» when the extractor saw a bare 1–12 hour and both
+        readings are still bookable. Clears the times so none is stored; the
+        tapped button («21:00–23:00») comes back as an explicit range."""
+        if not extracted.get("time_ampm_ambiguous"):
+            return None
+        options = ampm_candidates(target.get("date"), target.get("time_start"),
+                                  target.get("time_end"), now_almaty())
+        if len(options) != 2:
+            return None
+        target["time_start"] = target["time_end"] = None
+        titles = [f"{ts}–{display_end_time(te)}" if te else ts for ts, te in options]
+        return self.buttons.get_buttons(T["ask_ampm"][lang], titles)
 
     def _with_platform_link(self, reply: str, data: dict, chat_id: str, phone: str,
                             user_message: str = "") -> str:

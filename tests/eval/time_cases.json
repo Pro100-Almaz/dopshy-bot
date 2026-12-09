@@ -473,5 +473,64 @@
    "time_start": "04:00",
    "time_end": null
   }
+ },
+ {
+  "id": "ampm_kz_9_two_hours",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "ертең сағат 9-дан бастап екі сағат",
+  "expect": {
+   "time_ampm_ambiguous": true
+  }
+ },
+ {
+  "id": "ampm_ru_9_evening",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра в 9 вечера",
+  "expect": {
+   "time_ampm_ambiguous": false,
+   "time_start": "21:00"
+  }
+ },
+ {
+  "id": "ampm_ru_24h_range",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра 21:00-23:00",
+  "expect": {
+   "time_ampm_ambiguous": false
+  }
+ },
+ {
+  "id": "ampm_button_reply",
+  "now": "2026-12-09T15:00",
+  "history": [
+   {
+    "role": "user",
+    "content": "ертең сағат 9-дан бастап екі сағат"
+   },
+   {
+    "role": "assistant",
+    "content": "⏰ Уточните, пожалуйста: утро или вечер?"
+   }
+  ],
+  "text": "21:00–23:00",
+  "expect": {
+   "time_ampm_ambiguous": false,
+   "time_start": "21:00",
+   "time_end": "23:00"
+  }
+ },
+ {
+  "id": "ampm_ru_7_morning_hour",
+  "now": "2026-12-09T15:00",
+  "history": [],
+  "text": "завтра в 7 утра на час",
+  "expect": {
+   "time_ampm_ambiguous": false,
+   "time_start": "07:00",
+   "time_end": "08:00"
+  }
  }
 ]

@@ -244,3 +244,32 @@ def resolve_booking_times(
             date_str = (now.date() + timedelta(days=1)).isoformat()
 
     return date_str, time_start, time_end
+
+
+def ampm_candidates(
+    date_str: str | None, time_start: str | None, time_end: str | None, now: datetime,
+) -> list[tuple[str, str | None]]:
+    """Morning/evening readings of a 1–12 start hour that are still in the future.
+
+    The end moves with the start (same +12h, modulo 24h). Each reading goes
+    through resolve_booking_times (night rule) and normalize_end_time
+    (end-of-day rule) exactly as the booking flow would store it.
+    """
+    if not date_str or not time_start:
+        return []
+    hour = int(time_start[:2])
+    if not 1 <= hour <= 12:
+        return []
+
+    def shift(t: str, by: int) -> str:
+        return f"{(int(t[:2]) + by) % 24:02d}{t[2:5]}"
+
+    out = []
+    for by in (0, 12):
+        ts, te = shift(time_start, by), time_end and shift(time_end, by)
+        d, ts, te = resolve_booking_times(date_str, ts, te, None, now)
+        if te:
+            te = normalize_end_time(ts, te)
+        if datetime.fromisoformat(f"{d}T{ts}").replace(tzinfo=now.tzinfo) > now:
+            out.append((ts, te))
+    return out

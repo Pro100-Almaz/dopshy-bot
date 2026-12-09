@@ -26,7 +26,8 @@ def run_case(case: dict, now: datetime) -> str:
         )
     except Exception as e:  # ValueError from resolver, API errors: count as FAIL
         return f"{case['id']}: FAIL error: {e!r}"
-    got = {"date": date, "time_start": ts, "time_end": te}
+    got = {"date": date, "time_start": ts, "time_end": te,
+           "time_ampm_ambiguous": d.get("time_ampm_ambiguous")}
     bad = [f"{k}: got {got[k]!r} expected {v!r}" for k, v in case["expect"].items() if got[k] != v]
     return f"{case['id']}: " + ("PASS" if not bad else "FAIL " + "; ".join(bad))
 

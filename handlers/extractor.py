@@ -61,6 +61,7 @@ def extract_booking_details(history: List[Dict[str, str]], user_text: str) -> Di
             "time_start": None,
             "time_end": None,
             "duration_minutes": None,
+            "time_ampm_ambiguous": False,
             "field": None,
             "players": None,
             "name": None,
