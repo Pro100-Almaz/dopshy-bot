@@ -294,6 +294,7 @@ class LlmBookingFlowHandler:
             logger.info("[LLM_FLOW] Earlier-start button: %s-%s", groups[0], groups[1])
 
         # Handle legacy field button reply (e.g., "Поле 1 (5x5)")
+        explicit_field = False
         if not data.get("field") and not fmt_btn:
             field_btn = _FIELD_BTN_RE.search(user_message)
             if field_btn:
@@ -302,6 +303,7 @@ class LlmBookingFlowHandler:
                 if any(f["id"] == fid and f["format"] == fmt for f in config.BOOKING_FIELDS):
                     data["field"] = fid
                     data["format"] = fmt
+                    explicit_field = True
 
         # ── 1. Check for an existing draft ────────────────────────────────
         draft = booking_repo.get_existing_draft(phone)
@@ -338,7 +340,7 @@ class LlmBookingFlowHandler:
 
         # Create a new draft with whatever data was extracted
         self._resolve_times(data, data, user_message)
-        if data.get("format"):
+        if data.get("format") and not explicit_field:
             # end may only be known now; re-resolve so availability uses final times/date
             data["field"] = self._resolve_field_id(data["format"], data)
         client_token = str(uuid.uuid4())
@@ -412,6 +414,8 @@ class LlmBookingFlowHandler:
     def _resolve_times(target: dict, extracted: dict, user_message: str) -> None:
         """Fill the missing time from a stated duration and apply the night date shift."""
         dur = extracted.get("duration_minutes")
+        if not isinstance(dur, int):
+            dur = None  # the extractor is an LLM: never compare a stray string to ints
         if (dur and 30 <= dur <= 720 and not extracted.get("time_end")
                 and _DURATION_MARKER_RE.search(user_message)):
             target["time_end"] = None  # duration stated in THIS message beats a stale end
@@ -419,6 +423,9 @@ class LlmBookingFlowHandler:
             target.get("date"), target.get("time_start"), target.get("time_end"),
             dur, now_almaty(),
         )
+        if target.get("time_start") and target.get("time_end"):
+            # a duration can land the end on midnight: same end-of-day rule as handle()
+            target["time_end"] = normalize_end_time(target["time_start"], target["time_end"])
 
     @staticmethod
     def _resolve_field_id(format_str: str, data: dict) -> int | None:

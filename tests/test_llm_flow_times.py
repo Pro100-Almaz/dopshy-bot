@@ -106,3 +106,10 @@ def test_handle_new_draft_resolves_field_after_duration(monkeypatch, now15):
                  "customer_name": None}
     assert h.handle(extracted, "c", "завтра в 19:00 на 2 часа, 5x5", "7000") == "ok"
     assert got["time_end"] == "21:00" and got["field"] == 7
+
+
+def test_duration_ending_at_midnight_is_end_of_day(now15):
+    t = {"date": "2026-12-10", "time_start": "22:00", "time_end": None}
+    h._resolve_times(t, {"time_start": "22:00", "time_end": None, "duration_minutes": 120},
+                     "в 22:00 на 2 часа")
+    assert t["time_end"] == "23:59"
