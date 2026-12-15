@@ -55,7 +55,16 @@ from utils import (
     now_almaty,
     parse_player_count,
     resolve_booking_times,
+    today_almaty,
 )
+from handlers.booking_buttons import (
+    BUCKET_LABELS,
+    bucket_windows,
+    date_buttons,
+    parse_bucket_tap,
+    parse_date_tap,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +189,14 @@ T = {
                              "kk": "⏰ Бұл уақыт өтіп кетті. Болашақ уақытты жазыңыз."},
     "field_label":          {"ru": "Поле",
                              "kk": "Алаң"},
+    "ask_date_buttons":     {"ru": "📅 На какую дату? Выберите или напишите другую дату (напр. *20.12*)",
+                             "kk": "📅 Қай күнге? Таңдаңыз немесе басқа күнді жазыңыз (мыс. *20.12*)"},
+    "ask_field_buttons":    {"ru": "📅 {date}\n⚽ Выберите поле:",
+                             "kk": "📅 {date}\n⚽ Алаңды таңдаңыз:"},
+    "ask_bucket":           {"ru": "📅 {date}, Поле {fid} ({fmt})\n⏰ Когда удобно?",
+                             "kk": "📅 {date}, Алаң {fid} ({fmt})\n⏰ Қашан ыңғайлы?"},
+    "bucket_windows":       {"ru": "Свободно ({bucket}): {times}",
+                             "kk": "Бос ({bucket}): {times}"},
 
 }
 
@@ -217,6 +234,44 @@ class LlmBookingFlowHandler:
     helper = BaseHelper()
     buttons = BaseButton()
     checker = BaseChecker(asker, formatter, buttons, draft_handler, )
+
+    def _apply_button_taps(self, data: dict, user_message: str) -> bool:
+        """Apply date / field / format button taps to `data`.
+
+        Returns True when an exact field was tapped (the caller must not
+        re-resolve the field from its format).
+        """
+        tapped_date = parse_date_tap(user_message, today_almaty())
+        if tapped_date:
+            data["date"] = tapped_date
+
+        field_btn = _FIELD_BTN_RE.search(user_message)
+        if field_btn:
+            fid, fmt = int(field_btn.group(1)), field_btn.group(2)
+            if any(f["id"] == fid and f["format"] == fmt for f in config.BOOKING_FIELDS):
+                data["field"], data["format"] = fid, fmt
+                return True
+
+        fmt_btn = _FORMAT_BTN_RE.search(user_message)
+        if fmt_btn and any(f["format"] == fmt_btn.group(1) for f in config.BOOKING_FIELDS):
+            data["format"] = fmt_btn.group(1)
+            data["field"] = self._resolve_field_id(data["format"], data)
+        return False
+
+    def _bucket_reply(self, current: dict, user_message: str) -> str | None:
+        """Windows of a tapped time-of-day bucket, or None if not applicable."""
+        bucket = parse_bucket_tap(user_message)
+        if not bucket or not current.get("date") or not current.get("field") or current.get("time_start"):
+            return None
+        lang = current.get("lang", "ru")
+        spans = bucket_windows(booking_logic.get_free_windows(), current["date"],
+                               int(current["field"]), bucket)
+        if not spans:
+            return None
+        times = ", ".join(f"{s}–{display_end_time(e)}" for s, e in spans)
+        label = BUCKET_LABELS.get(lang, BUCKET_LABELS["ru"])[bucket]
+        return (self.asker.localize(lang, "bucket_windows", bucket=label, times=times)
+                + "\n\n" + self.asker.localize(lang, "ask_time"))
 
     # ══════════════════════════════════════════════════════════════════════
     #  Main Entry Point
@@ -277,13 +332,7 @@ class LlmBookingFlowHandler:
         if format_str:
             data["field"] = self._resolve_field_id(format_str, data)
 
-        # Handle format button reply (e.g., "5x5" or "6x6")
-        fmt_btn = _FORMAT_BTN_RE.search(user_message)
-        if fmt_btn:
-            fmt = fmt_btn.group(1)
-            if any(f["format"] == fmt for f in config.BOOKING_FIELDS):
-                data["format"] = fmt
-                data["field"] = self._resolve_field_id(fmt, data)
+        explicit_field = self._apply_button_taps(data, user_message)
 
         # Handle earlier-start button reply (e.g., "Начать 17:30–19:30").
         # Both times come from the button title itself, so the shift never
@@ -296,18 +345,6 @@ class LlmBookingFlowHandler:
             groups = [g for g in earlier_btn.groups() if g]
             data["time_start"], data["time_end"] = groups[0], groups[1]
             logger.info("[LLM_FLOW] Earlier-start button: %s-%s", groups[0], groups[1])
-
-        # Handle legacy field button reply (e.g., "Поле 1 (5x5)")
-        explicit_field = False
-        if not data.get("field") and not fmt_btn:
-            field_btn = _FIELD_BTN_RE.search(user_message)
-            if field_btn:
-                fid = int(field_btn.group(1))
-                fmt = field_btn.group(2)
-                if any(f["id"] == fid and f["format"] == fmt for f in config.BOOKING_FIELDS):
-                    data["field"] = fid
-                    data["format"] = fmt
-                    explicit_field = True
 
         # ── 1. Check for an existing draft ────────────────────────────────
         draft = booking_repo.get_existing_draft(phone)
@@ -345,7 +382,8 @@ class LlmBookingFlowHandler:
                 self.draft_handler.update_draft_in_db(draft["id"], merged, clear_times=True)
             else:
                 self.draft_handler.update_draft_in_db(draft["id"], merged)
-            reply = ampm_q or self._evaluate_and_respond(merged)
+            reply = (ampm_q or self._bucket_reply(merged, user_message)
+                     or self._evaluate_and_respond(merged))
             return self._with_platform_link(reply, merged, chat_id, phone, user_message)
 
         # Create a new draft with whatever data was extracted
@@ -694,7 +732,11 @@ class LlmBookingFlowHandler:
             return self.checker.check_field_only(data)
 
         # ── Nothing specific → ask for date (highest priority) ──
-        return self.asker.ask_date_priority(lang)
+        buttons = date_buttons(
+            today_almaty(), {str(w["date"]) for w in booking_logic.get_free_windows()}, lang)
+        if not buttons:
+            return self.asker.ask_date_priority(lang)
+        return self.buttons.get_buttons(self.asker.localize(lang, "ask_date_buttons"), buttons)
 
     def _show_general_availability(self, lang: str = "ru") -> str:
         """Full 7-day availability overview."""

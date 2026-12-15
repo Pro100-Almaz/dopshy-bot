@@ -1,4 +1,7 @@
 import config
+from handlers.booking_buttons import (
+    BUCKET_LABELS, bucket_windows, field_title, free_buckets, free_field_ids,
+)
 from handlers.base_classes.base_button import BaseButton
 from handlers.base_classes.base_draft_handler import BaseDraftHandler
 from handlers.payment.pricing import calculate_full_booking_price, fmt_price
@@ -125,6 +128,18 @@ class BaseChecker:
                     + "\n\n" + self.formatter.format_available_dates(free, lang)
             )
 
+        field_ids = free_field_ids(day_windows, date_str)
+        if len(field_ids) == 1:
+            f = next(f for f in config.BOOKING_FIELDS if f["id"] == field_ids[0])
+            data["field"], data["format"] = f["id"], f["format"]
+            if data.get("booking_id"):
+                self.draft_handler.update_draft_in_db(data["booking_id"], data)
+            return self.check_date_and_field(data)
+        if 2 <= len(field_ids) <= 3:
+            return self.buttons.get_buttons(
+                self.asker.localize(lang, "ask_field_buttons", date=self.formatter.fmt_date(date_str, lang)),
+                [field_title(f, lang) for f in field_ids],
+            )
         return (
             self.asker.localize(lang, "ask_time_polite", date=self.formatter.fmt_date(date_str, lang))
         )
@@ -169,13 +184,10 @@ class BaseChecker:
         )
         fmt = field_conf.get("format", "?")
 
-        matching_ids = {f["id"] for f in config.BOOKING_FIELDS if f["format"] == fmt}
-        windows = [
-            w for w in free
-            if str(w["date"]) == date_str and w["field"] in matching_ids
-        ]
+        windows = [w for w in free if str(w["date"]) == date_str and w["field"] == field_id]
+        buckets = free_buckets(windows, date_str, field_id)
 
-        if not windows:
+        if not buckets:
             day_windows = [w for w in free if str(w["date"]) == date_str]
             alt_text = self.formatter.format_windows_by_field(day_windows, lang)
             return (
@@ -185,18 +197,17 @@ class BaseChecker:
                     + "\n\n" + self.asker.localize(lang, "other_options") + "\n" + alt_text
             )
 
-        intervals = [(w["time_start"], w["time_end"]) for w in windows]
-        merged = booking_logic.merge_time_intervals(intervals)
-        times_str = ", ".join(
-            f"{self.formatter.fmt_time(s)}–{self.formatter.fmt_time(e)}"
-            for s, e in merged
-        )
-        return (
-                self.asker.localize(lang, "field_schedule",
-                   fid=field_id, fmt=fmt,
-                   date=self.formatter.fmt_date(date_str, lang), times=times_str)
-                + "\n\n" + self.asker.localize(lang, "write_time")
-        )
+        labels = BUCKET_LABELS.get(lang, BUCKET_LABELS["ru"])
+        if len(buckets) >= 2:
+            return self.buttons.get_buttons(
+                self.asker.localize(lang, "ask_bucket", date=self.formatter.fmt_date(date_str, lang),
+                                    fid=field_id, fmt=fmt),
+                [labels[b] for b in buckets],
+            )
+        spans = bucket_windows(windows, date_str, field_id, buckets[0])
+        times = ", ".join(f"{s}–{display_end_time(e)}" for s, e in spans)
+        return (self.asker.localize(lang, "bucket_windows", bucket=labels[buckets[0]], times=times)
+                + "\n\n" + self.asker.localize(lang, "ask_time"))
 
     def check_field_only(self, data: dict) -> str:
         """Rule 3: show available dates and time ranges for the given format."""
