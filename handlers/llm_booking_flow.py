@@ -371,6 +371,11 @@ class LlmBookingFlowHandler:
 
             current_data = self.helper.draft_to_data(draft)
             current_data["lang"] = lang
+            # The extractor re-reads "(5x5)" of a tapped "Поле 3 (5x5)" from history and
+            # _resolve_field_id would swap in the first free 5x5: keep the draft's field.
+            if (not explicit_field and current_data.get("field")
+                    and data.get("format") and data["format"] == current_data.get("format")):
+                data["field"] = current_data["field"]
             merged = self.helper.merge_data(current_data, data)
             client_date = merged.get("date")  # before the night shift in _resolve_times
             self._resolve_times(merged, data, user_message)

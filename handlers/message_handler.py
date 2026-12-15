@@ -764,6 +764,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     handler = LlmBookingFlowHandler()
                     reply = handler.handle(extracted, chat_id, user_text, sender_id, lang,
                                            channel.provider)
+                    append_message(chat_id, "user", user_text)
                     _send_flow_reply(channel, sender_id, chat_id, handler, reply)
                     return
 

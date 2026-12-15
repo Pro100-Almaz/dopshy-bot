@@ -68,6 +68,7 @@ def test_single_bucket_lists_windows_and_asks_time(monkeypatch):
     _free(monkeypatch, [_w(2, "18:00", "20:00"), _w(2, "21:00", "23:59")])
     out = h._evaluate_and_respond({"lang": "ru", "date": "2026-12-16", "field": 2})
     assert "18:00–20:00, 21:00–00:00" in out and T["ask_time"]["ru"] in out
+    assert out.startswith("📅 ") and "Поле 2 (5x5)" in out  # header: the field step may have been skipped
 
 
 def test_field_tap_keeps_exact_field():
@@ -84,7 +85,7 @@ def test_date_tap_sets_date():
 
 def test_bucket_tap_lists_windows(free_all):
     out = h._bucket_reply({"lang": "ru", "date": "2026-12-16", "field": 2, "time_start": None}, "Вечер")
-    assert "Вечер" in out and T["ask_time"]["ru"] in out
+    assert "Вечер" in out and "18:00–00:00" in out and T["ask_time"]["ru"] in out
 
 
 def test_bucket_tap_without_date_field_falls_through(free_all):
@@ -97,3 +98,57 @@ def test_full_request_gets_no_buttons(free_all, monkeypatch):
     monkeypatch.setattr(h.checker, "check_full_slot", lambda d: called.append(d) or "ok")
     assert h._evaluate_and_respond({"lang": "ru", "date": "2026-12-16", "time_start": "19:00",
                                     "time_end": "21:00", "field": 2}) == "ok" and called
+
+
+# ── multi-turn handle(): DB and extractor mocked, draft kept in a dict ────────
+
+@pytest.fixture
+def store(monkeypatch, free_all):
+    monkeypatch.setattr(booking_logic, "get_all_booked", lambda *a, **k: [])
+    monkeypatch.setattr(booking_logic, "check_range_free", lambda *a, **k: True)
+    monkeypatch.setattr(flow.platform_prefill, "is_enabled", lambda: False)
+    st = {}
+
+    def update(bid, data, clear_times=False):
+        for k in ("date", "time_start", "time_end", "field", "format", "customer_name"):
+            if data.get(k) is not None:
+                st["d"][k] = data[k]
+
+    def create(**kw):
+        st["d"] = {"id": 1, "client_token": "t",
+                   **{k: v for k, v in kw.items() if k not in ("bot_name", "chat_id", "phone", "client_token")}}
+        return {"data": {"booking_id": 1}}
+
+    monkeypatch.setattr(flow.booking_repo, "get_existing_draft", lambda phone: st.get("d"))
+    monkeypatch.setattr(LlmBookingFlowHandler.draft_handler, "update_draft_in_db", update)
+    monkeypatch.setattr(LlmBookingFlowHandler.checker.draft_handler, "update_draft_in_db", update)
+    monkeypatch.setattr(flow.postgres, "create_draft", create)
+    return st
+
+
+def test_handle_tap_flow_keeps_tapped_field(store):
+    fh = LlmBookingFlowHandler()
+    out = fh.handle({}, "c", "есть свободные слоты?", "7")
+    assert _titles(out) == ["Сегодня 15.12", "Завтра 16.12", "Послезавтра 17.12"]
+    out = fh.handle({}, "c", "Завтра 16.12", "7")
+    assert _titles(out) == ["Поле 1 (6x6)", "Поле 2 (5x5)", "Поле 3 (5x5)"]
+    out = fh.handle({}, "c", "Поле 3 (5x5)", "7")
+    assert _titles(out) == ["Утро", "День", "Вечер"] and store["d"]["field"] == 3
+    out = fh.handle({}, "c", "Вечер", "7")
+    assert "18:00–00:00" in out and T["ask_time"]["ru"] in out
+    # the extractor re-reads "(5x5)" from history on the typed-time turn
+    fh.handle({"date": "2026-12-16", "time_start": "19:00", "time_end": "21:00", "field": "5x5"},
+              "c", "19:00-21:00", "7")
+    assert store["d"]["field"] == 3
+
+
+def test_handle_typed_format_not_switched_to_other_size(store, monkeypatch):
+    _free(monkeypatch, [_w(1, "08:00", "23:59")])  # only the 6x6 is free
+    out = LlmBookingFlowHandler().handle({"date": "2026-12-16", "field": "5x5"}, "c", "5x5 завтра", "7")
+    assert store["d"].get("field") != 1 and store["d"]["format"] == "5x5"
+    assert "5x5" in out and "Утро" not in out
+
+
+def test_handle_typed_format_limits_field_buttons(store):
+    out = LlmBookingFlowHandler().handle({"date": "2026-12-16", "field": "5x5"}, "c", "5x5 завтра", "7")
+    assert _titles(out) == ["Поле 2 (5x5)", "Поле 3 (5x5)"]

@@ -129,6 +129,16 @@ class BaseChecker:
             )
 
         field_ids = free_field_ids(day_windows, date_str)
+        if data.get("format"):  # a typed size ("5x5 завтра") limits the choice to that size
+            fmt_ids = {f["id"] for f in config.BOOKING_FIELDS if f["format"] == data["format"]}
+            field_ids = [i for i in field_ids if i in fmt_ids]
+            if not field_ids:
+                return (
+                    self.asker.localize(lang, "field_booked_date", fmt=data["format"],
+                                        date=self.formatter.fmt_date(date_str, lang))
+                    + "\n\n" + self.asker.localize(lang, "other_options") + "\n"
+                    + self.formatter.format_windows_by_field(day_windows, lang)
+                )
         if len(field_ids) == 1:
             f = next(f for f in config.BOOKING_FIELDS if f["id"] == field_ids[0])
             data["field"], data["format"] = f["id"], f["format"]
@@ -206,7 +216,9 @@ class BaseChecker:
             )
         spans = bucket_windows(windows, date_str, field_id, buckets[0])
         times = ", ".join(f"{s}–{display_end_time(e)}" for s, e in spans)
-        return (self.asker.localize(lang, "bucket_windows", bucket=labels[buckets[0]], times=times)
+        header = self.asker.localize(lang, "ask_bucket", date=self.formatter.fmt_date(date_str, lang),
+                                     fid=field_id, fmt=fmt).split("\n")[0]  # date + field, no question
+        return (header + "\n" + self.asker.localize(lang, "bucket_windows", bucket=labels[buckets[0]], times=times)
                 + "\n\n" + self.asker.localize(lang, "ask_time"))
 
     def check_field_only(self, data: dict) -> str:
