@@ -14,7 +14,6 @@ from chat.conversation import append_message, get_history, clear_history
 from chat.llm import get_ai_response, route_incoming_message, route_trial_message, transcribe_audio
 from handlers.extractor import extract_booking_details
 from handlers.payment.pricing import process_field_prices, fmt_price
-from handlers.questions import check_slots
 from handlers.sessions.base_session import BasePromptBuilder
 from handlers.sessions.trial_session import handle_trial_turn
 from handlers.llm_trial_flow import _STALL_LIMIT, LlmTrialFlowHandler, is_draft_abandoned
@@ -39,7 +38,9 @@ from handlers.edit_trial import (
     handle_trial_status_request,
 )
 from integrations import booking_service, payment_validation, booking, trial
-from utils import display_end_time, parse_relative_weekdays
+from handlers import booking_buttons
+from integrations import platform_prefill
+from utils import display_end_time, parse_relative_weekdays, today_almaty
 from integrations.repo import academy_repo, booking_repo
 from integrations.repo import postgres as _pg
 from handlers.llm_booking_flow import LlmBookingFlowHandler
@@ -69,6 +70,21 @@ def send_text_message(channel: OutboundChannel, to: str, text: str) -> dict | No
             exc,
         )
         return None
+
+
+def _send_flow_reply(channel, sender_id: str, chat_id: str, handler, reply: str) -> None:
+    """Send a booking-flow reply; a pending website link goes first as its own cta_url message."""
+    link = getattr(handler, "pending_link", None)
+    if link:
+        cta, text_note = link
+        try:
+            send_text_message(channel, sender_id, cta)
+            append_message(chat_id, "assistant", text_note)
+        except Exception:  # noqa: BLE001 - the link is a convenience
+            logger.exception("[BOOKING] cta_url link send failed, falling back to text note")
+            reply = platform_prefill.prepend_note(reply, text_note)
+    append_message(chat_id, "assistant", reply)
+    send_text_message(channel, sender_id, reply)
 
 
 # ── Pre-LLM confirmation short-circuit helpers ────────────────────────────────
@@ -686,13 +702,24 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                         "[BOOKING] Pre-LLM confirm short-circuit (%s) for draft id=%s",
                         _confirm, _ready_draft["id"],
                     )
-                    reply = LlmBookingFlowHandler().handle(
+                    handler = LlmBookingFlowHandler()
+                    reply = handler.handle(
                         {}, chat_id, user_text, sender_id, _lang, channel.provider
                     )
                     append_message(chat_id, "user", user_text)
-                    append_message(chat_id, "assistant", reply)
-                    send_text_message(channel, sender_id, reply)
+                    _send_flow_reply(channel, sender_id, chat_id, handler, reply)
                     return
+
+            # Button taps (date / field / time of day) go straight into the flow with NO
+            # extractor run, so a bare "Вечер" can't be misrouted or given an LLM-guessed time.
+            if _ready_draft and booking_buttons.is_button_tap(user_text, today_almaty()):
+                handler = LlmBookingFlowHandler()
+                reply = handler.handle(
+                    {}, chat_id, user_text, sender_id, _infer_confirm_lang(user_text), channel.provider
+                )
+                append_message(chat_id, "user", user_text)
+                _send_flow_reply(channel, sender_id, chat_id, handler, reply)
+                return
 
             intent, lang = route_incoming_message(history, user_text)
             logger.info("[BOOKING] Intent detection replied, Intent is %s, lang=%s", intent, lang)
@@ -710,25 +737,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                 send_text_message(channel, sender_id, _LOCATION_MESSAGE)
                 return
 
-            elif intent == 'question_slots':
-                # If the user named a date, show slots for that day only; otherwise
-                # fall back to the full 7-day overview. _check_date_only also handles
-                # the "no free slots on that date" case (lists alternative dates).
-                slots_date = extract_booking_details(history, user_text).get("date")
-                logger.info("[BOOKING] question_slots — extracted date=%s", slots_date)
-                if slots_date:
-                    response = check_slots({"date": slots_date, "lang": lang},
-                                           chat_id, user_text, sender_id, lang)
-                else:
-                    response = (f"Давайте забронируем! Вот доступные слоты\n–––––\n"
-                                f"Брондайық! Бос слоттар:\n\n{availability_ctx}\n\n"
-                                f"Укажите дату, время, или размер поля.\n–––––\n"
-                                f"Күнді, уақытты немесе алаң өлшемін жазыңыз.")
-
-                send_text_message(channel, sender_id, response)
-                return
-
-            elif intent in ['booking_new', 'booking_continue']:
+            elif intent in ['booking_new', 'booking_continue', 'question_slots']:
                 if has_awaiting_payments(sender_id):
                     send_text_message(channel, sender_id,
                                       'Вы не можете создать новую бронь пока не оплатите предыдущую! \n'
@@ -742,9 +751,8 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                 reply = handler.handle(extracted_data, chat_id, user_text, sender_id, lang,
                                        channel.provider)
                 append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", reply)
                 logger.info("[LLM2] reply: %s", reply)
-                send_text_message(channel, sender_id, reply)
+                _send_flow_reply(channel, sender_id, chat_id, handler, reply)
                 return
 
             elif intent == 'booking_edit':
@@ -756,7 +764,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     handler = LlmBookingFlowHandler()
                     reply = handler.handle(extracted, chat_id, user_text, sender_id, lang,
                                            channel.provider)
-                    send_text_message(channel, sender_id, reply)
+                    _send_flow_reply(channel, sender_id, chat_id, handler, reply)
                     return
 
                 diff = {}

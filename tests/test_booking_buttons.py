@@ -73,3 +73,11 @@ def test_cta_url_payload():
 def test_unknown_lang_falls_back_to_ru():
     assert date_buttons(D, {"2026-12-16"}, "en") == ["Завтра 16.12"]
     assert field_title(2, "en") == "Поле 2 (5x5)"
+
+
+def test_is_button_tap():
+    from handlers.booking_buttons import is_button_tap
+    for t in ("Завтра 16.12", "Вечер", field_title(2, "ru")):
+        assert is_button_tap(t, D)
+    for t in ("вечером в 7", "привет"):
+        assert not is_button_tap(t, D)

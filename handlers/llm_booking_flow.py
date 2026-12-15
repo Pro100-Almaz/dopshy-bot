@@ -227,6 +227,8 @@ class LlmBookingFlowHandler:
     """
 
     BOT_NAME = "dopsy_bot"
+    # (cta_url json, text note) set by _with_platform_link; sent by the caller before the reply
+    pending_link: tuple[str, str] | None = None
 
     asker = BaseAsker(T)
     draft_handler = BaseDraftHandler(BOT_NAME)
@@ -294,6 +296,7 @@ class LlmBookingFlowHandler:
             None — not a booking intent; caller should fall through to RAG/LLM
         """
         data["lang"] = lang
+        self.pending_link = None
 
         # Guard against malformed values the extractor may emit despite the
         # prompt (e.g. "24:30", "2026-13-40", a non-numeric player count).
@@ -489,11 +492,12 @@ class LlmBookingFlowHandler:
                 platform_prefill.retry_later(chat_id)
                 return reply
             logger.info("[LLM_FLOW] prefill link offered to %s", chat_id)
-            text = platform_prefill.note(
-                lang, url, has_date=bool(date_str), has_time=has_time,
-                availability=platform_prefill.asks_availability(user_message),
-            )
-            return platform_prefill.prepend_note(reply, text)
+            kw = dict(has_date=bool(date_str), has_time=has_time,
+                      availability=platform_prefill.asks_availability(user_message))
+            cta = self.buttons.get_cta_url(
+                platform_prefill.cta_body(lang, **kw), platform_prefill.CTA_LABEL.get(lang, "Забронировать"), url)
+            self.pending_link = (cta, platform_prefill.note(lang, url, **kw))
+            return reply
         except Exception:  # noqa: BLE001
             logger.exception("[LLM_FLOW] platform link failed — continuing without it")
             return reply

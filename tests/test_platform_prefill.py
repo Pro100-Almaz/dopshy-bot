@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import json
+
 import pytest
 import requests
 
@@ -127,7 +129,7 @@ from handlers.llm_booking_flow import LlmBookingFlowHandler  # noqa: E402
 
 
 def _flow_data(**kw):
-    d = {"date": "2026-11-06", "time_start": "19:00", "time_end": "20:00", "field": 1,
+    d = {"date": "2026-11-06", "time_start": "19:00", "time_end": "20:00", "field": 2,
          "format": "5x5", "lang": "ru", "customer_name": None}
     d.update(kw)
     return d
@@ -145,21 +147,28 @@ def flow(enabled):
         yield LlmBookingFlowHandler(), bl, claim, create
 
 
-def test_flow_appends_link_to_plain_reply(flow):
+def test_flow_sets_pending_link_and_keeps_reply(flow):
     h, _, _, create = flow
     out = h._with_platform_link("5x5 свободно. Имя?", _flow_data(), "c", "77011234567")
-    assert out.endswith("5x5 свободно. Имя?") and URL in out and "Спасибо" in out
+    assert out == "5x5 свободно. Имя?"
+    cta, note = h.pending_link
+    p = json.loads(cta)
+    assert p["type"] == "cta_url" and p["action"]["parameters"]["url"] == URL
+    assert URL not in p["body"]["text"] and URL in note
     assert create.call_args.kwargs["time_start"] == "19:00"
 
 
-def test_flow_keeps_button_json_valid(flow):
-    import json
+def test_cta_body_has_no_url_or_tail():
+    b = platform_prefill.cta_body("ru", availability=True)
+    assert "{url}" not in b and "продолжить" not in b and not b.endswith(":")
+
+
+def test_flow_keeps_button_json_untouched(flow):
     h = flow[0]
     reply = json.dumps({"type": "button", "body": {"text": "Выберите размер поля:"},
                         "action": {"buttons": [{"type": "reply", "reply": {"id": "id_1", "title": "5x5"}}]}})
-    out = json.loads(h._with_platform_link(reply, _flow_data(field=None), "c", "77011234567"))
-    assert URL in out["body"]["text"] and out["body"]["text"].endswith("Выберите размер поля:")
-    assert out["action"]["buttons"][0]["reply"]["title"] == "5x5"
+    assert h._with_platform_link(reply, _flow_data(field=None), "c", "77011234567") == reply
+    assert URL in h.pending_link[1]
 
 
 def test_flow_skips_taken_slot(flow):
@@ -167,6 +176,7 @@ def test_flow_skips_taken_slot(flow):
     bl.check_range_free.return_value = False
     assert h._with_platform_link("занято", _flow_data(), "c", "77011234567") == "занято"
     create.assert_not_called()
+    assert h.pending_link is None
 
 
 def test_flow_skips_at_confirm_step(flow):
@@ -181,7 +191,7 @@ def test_flow_offers_on_first_reply_before_any_details(flow):
     out = h._with_platform_link("📅 На какую дату?", _flow_data(date=None, time_start=None, time_end=None,
                                                               field=None, format=None), "c", "77011234567",
                                 "хочу бронь")
-    assert URL in out and out.endswith("📅 На какую дату?") and "время вводить не нужно" in out
+    assert out == "📅 На какую дату?" and "время вводить не нужно" in h.pending_link[1]
     assert create.call_args.kwargs["date"] is None and create.call_args.kwargs["time_start"] is None
 
 
@@ -206,7 +216,7 @@ def test_flow_availability_question_gets_availability_wording(flow):
     h = flow[0]
     out = h._with_platform_link("r", _flow_data(date=None, time_start=None, time_end=None, field=None),
                                 "c", "7", "какое время доступно?")
-    assert "свободные слоты" in out
+    assert out == "r" and "свободные слоты" in h.pending_link[1]
 
 
 def test_flow_does_not_offer_when_requested_slot_is_taken(flow):
@@ -221,7 +231,8 @@ def test_flow_offers_once(flow):
     claim.side_effect = [True, False]
     first = h._with_platform_link("r", _flow_data(), "c", "7")
     second = h._with_platform_link("r", _flow_data(), "c", "7")
-    assert URL in first and second == "r" and create.call_count == 1
+    assert first == "r" and URL in h.pending_link[1] and create.call_count == 1
+    assert second == "r"
 
 
 def test_flow_never_raises(flow):

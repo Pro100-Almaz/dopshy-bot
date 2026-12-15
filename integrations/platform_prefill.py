@@ -128,6 +128,17 @@ def note(lang: str, url: str, *, has_date: bool = False, has_time: bool = False,
     return notes[key].format(url=url)
 
 
+CTA_LABEL = {"ru": "Забронировать", "kk": "Брондау"}
+
+
+def cta_body(lang: str, *, has_date: bool = False, has_time: bool = False,
+             availability: bool = False) -> str:
+    """The same offer text as note(), without the URL line and the "continue here:" tail
+    (the link rides on a cta_url button instead)."""
+    text = note(lang, "{url}", has_date=has_date, has_time=has_time, availability=availability)
+    return text.split("\n{url}")[0].rstrip(":")
+
+
 def prepend_note(reply: str, text: str) -> str:
     """Put `text` in front of a bot reply without breaking its format.
 

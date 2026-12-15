@@ -71,3 +71,9 @@ def parse_bucket_tap(text: str) -> str | None:
             if t == label.lower():
                 return key
     return None
+
+
+def is_button_tap(text: str, today: date) -> bool:
+    """True when `text` is exactly a date / time-of-day / field button title."""
+    from handlers.llm_booking_flow import _FIELD_BTN_RE  # lazy: llm_booking_flow imports this module
+    return bool(parse_date_tap(text, today) or parse_bucket_tap(text) or _FIELD_BTN_RE.search(text))
