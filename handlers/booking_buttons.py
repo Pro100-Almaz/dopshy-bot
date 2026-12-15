@@ -76,4 +76,13 @@ def parse_bucket_tap(text: str) -> str | None:
 def is_button_tap(text: str, today: date) -> bool:
     """True when `text` is exactly a date / time-of-day / field button title."""
     from handlers.llm_booking_flow import _FIELD_BTN_RE  # lazy: llm_booking_flow imports this module
-    return bool(parse_date_tap(text, today) or parse_bucket_tap(text) or _FIELD_BTN_RE.search(text))
+    return bool(parse_date_tap(text, today) or parse_bucket_tap(text) or _FIELD_BTN_RE.fullmatch(text.strip()))
+
+
+def tap_lang(text: str) -> str:
+    """Language of a button tap, read from its label ("ru" when it is not a kk label)."""
+    t = text.strip()
+    low = t.lower()
+    kk = (t.startswith("Алаң") or any(low.startswith(w.lower()) for w in DATE_WORDS["kk"])
+          or low in {v.lower() for v in BUCKET_LABELS["kk"].values()})
+    return "kk" if kk else "ru"

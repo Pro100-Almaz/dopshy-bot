@@ -78,7 +78,7 @@ def _send_flow_reply(channel, sender_id: str, chat_id: str, handler, reply: str)
     if link:
         cta, text_note = link
         try:
-            send_text_message(channel, sender_id, cta)
+            _send_text_message(channel, sender_id, cta)  # raw sender: the wrapper swallows HTTP errors
             append_message(chat_id, "assistant", text_note)
         except Exception:  # noqa: BLE001 - the link is a convenience
             logger.exception("[BOOKING] cta_url link send failed, falling back to text note")
@@ -715,7 +715,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             if _ready_draft and booking_buttons.is_button_tap(user_text, today_almaty()):
                 handler = LlmBookingFlowHandler()
                 reply = handler.handle(
-                    {}, chat_id, user_text, sender_id, _infer_confirm_lang(user_text), channel.provider
+                    {}, chat_id, user_text, sender_id, booking_buttons.tap_lang(user_text), channel.provider
                 )
                 append_message(chat_id, "user", user_text)
                 _send_flow_reply(channel, sender_id, chat_id, handler, reply)

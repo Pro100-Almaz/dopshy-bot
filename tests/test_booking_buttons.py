@@ -79,5 +79,11 @@ def test_is_button_tap():
     from handlers.booking_buttons import is_button_tap
     for t in ("Завтра 16.12", "Вечер", field_title(2, "ru")):
         assert is_button_tap(t, D)
-    for t in ("вечером в 7", "привет"):
+    for t in ("вечером в 7", "привет", "Поле 2 (5x5) завтра в 19:00"):
         assert not is_button_tap(t, D)
+
+
+def test_tap_lang():
+    from handlers.booking_buttons import tap_lang
+    assert tap_lang("Кешке") == "kk" and tap_lang("Алаң 2 (5x5)") == "kk" and tap_lang("Ертең 16.12") == "kk"
+    assert tap_lang("Вечер") == "ru" and tap_lang("Поле 2 (5x5)") == "ru"
