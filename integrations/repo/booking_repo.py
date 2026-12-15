@@ -159,6 +159,26 @@ def get_user_upcoming_bookings(phone: str) -> list[dict]:
             return [dict(r) for r in cur.fetchall()]
 
 
+def get_last_customer_name(phone: str) -> str | None:
+    """Name to prefill for a returning client: the registered customer's name,
+    else the name on their latest real booking, else None."""
+    variants = phone_variants(phone)
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT name FROM customers WHERE phone = ANY(%s) AND COALESCE(name, '') <> '' LIMIT 1",
+                        (variants,))
+            row = cur.fetchone()
+            if row:
+                return row[0]
+            cur.execute("""
+                SELECT customer_name FROM bookings
+                WHERE phone = ANY(%s) AND NOT is_test AND COALESCE(customer_name, '') <> ''
+                ORDER BY created_at DESC, id DESC LIMIT 1
+            """, (variants,))
+            row = cur.fetchone()
+            return row[0] if row else None
+
+
 def get_user_editable_bookings(phone: str) -> list[dict]:
     """Bookings this client could potentially edit (future, slot-holding state).
 

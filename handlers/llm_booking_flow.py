@@ -483,10 +483,15 @@ class LlmBookingFlowHandler:
             if not platform_prefill.claim_offer(chat_id):
                 return reply
             lang = data.get("lang", "ru")
+            try:
+                saved_name = booking_repo.get_last_customer_name(phone)
+            except Exception:  # noqa: BLE001 — a DB error means no name, never no link
+                logger.exception("[LLM_FLOW] saved-name lookup failed — link without a name")
+                saved_name = None
             url = platform_prefill.create_prefill_link(
                 phone, field=data.get("field"), date=date_str,
                 time_start=ts if has_time else None, time_end=te if has_time else None,
-                lang=lang, conversation_id=chat_id,
+                lang=lang, conversation_id=chat_id, customer_name=saved_name,
             )
             if not url:
                 platform_prefill.retry_later(chat_id)

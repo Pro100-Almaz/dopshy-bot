@@ -158,6 +158,20 @@ def test_flow_sets_pending_link_and_keeps_reply(flow):
     assert create.call_args.kwargs["time_start"] == "19:00"
 
 
+def test_flow_sends_saved_name(flow):
+    h, _, _, create = flow
+    with patch("handlers.llm_booking_flow.booking_repo.get_last_customer_name", return_value="Ерсултан"):
+        h._with_platform_link("Имя?", _flow_data(), "c", "77011234567")
+    assert create.call_args.kwargs["customer_name"] == "Ерсултан"
+
+
+def test_flow_name_lookup_error_still_links(flow):
+    h, _, _, create = flow
+    with patch("handlers.llm_booking_flow.booking_repo.get_last_customer_name", side_effect=RuntimeError):
+        h._with_platform_link("Имя?", _flow_data(), "c", "77011234567")
+    assert create.call_args.kwargs["customer_name"] is None and h.pending_link
+
+
 def test_cta_body_has_no_url_or_tail():
     b = platform_prefill.cta_body("ru", availability=True)
     assert "{url}" not in b and "продолжить" not in b and not b.endswith(":")
