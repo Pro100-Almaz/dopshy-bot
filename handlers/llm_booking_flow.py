@@ -385,6 +385,8 @@ class LlmBookingFlowHandler:
                 merged["field"] = self._resolve_field_id(
                     merged["format"], merged,
                 )
+            if not explicit_field:
+                self._move_to_free_same_size(merged)
 
             if ampm_q:  # the question means no time is chosen: drop stored ones too
                 self.draft_handler.update_draft_in_db(draft["id"], merged, clear_times=True)
@@ -528,6 +530,23 @@ class LlmBookingFlowHandler:
         if target.get("time_start") and target.get("time_end"):
             # a duration can land the end on midnight: same end-of-day rule as handle()
             target["time_end"] = normalize_end_time(target["time_start"], target["time_end"])
+
+    def _move_to_free_same_size(self, d: dict) -> None:
+        """The field is tapped before the time is known, so it may be busy at the time typed
+        later: move to a free field of the same size instead of dead-ending on «занято».
+        Never switches size; no free same-size field → keep it, check_full_slot says taken."""
+        if not all(d.get(k) for k in ("field", "format", "date", "time_start", "time_end")):
+            return
+        ts, te = d["time_start"], d["time_end"]
+        week_start, week_end = booking_logic.get_week_range()
+        extend = timedelta(days=1) if ts > te else timedelta(0)
+        booked = booking_logic.get_all_booked(week_start, week_end + extend)
+        if booking_logic.check_range_free(booked, d["date"], ts, te, int(d["field"])):
+            return
+        alt = self._resolve_field_id(d["format"], d)
+        if alt:
+            logger.info("[LLM_FLOW] field %s busy %s %s-%s, moving to free %s", d["field"], d["date"], ts, te, alt)
+            d["field"] = alt
 
     @staticmethod
     def _resolve_field_id(format_str: str, data: dict) -> int | None:

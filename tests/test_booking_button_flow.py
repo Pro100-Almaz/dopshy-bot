@@ -152,3 +152,32 @@ def test_handle_typed_format_not_switched_to_other_size(store, monkeypatch):
 def test_handle_typed_format_limits_field_buttons(store):
     out = LlmBookingFlowHandler().handle({"date": "2026-12-16", "field": "5x5"}, "c", "5x5 завтра", "7")
     assert _titles(out) == ["Поле 2 (5x5)", "Поле 3 (5x5)"]
+
+
+def test_handle_busy_tapped_field_moves_to_free_same_size(store, monkeypatch):
+    # prod 2026-12-15: «Поле 2 (5x5)» tapped, then 14:00-16:00 typed while only field 3 was free
+    # → the bot repeated «5x5 занято» three times. It must move to the free 5x5 instead.
+    monkeypatch.setattr(booking_logic, "check_range_free", lambda booked, d, ts, te, fid: fid == 3)
+    fh = LlmBookingFlowHandler()
+    fh.handle({}, "c", "есть свободные слоты?", "7")
+    fh.handle({}, "c", "Завтра 16.12", "7")
+    fh.handle({}, "c", "Поле 2 (5x5)", "7")
+    out = fh.handle({"date": None, "time_start": "14:00", "time_end": "16:00", "field": None},
+                    "c", "14:00-16:00", "7")
+    assert store["d"]["field"] == 3 and "занято" not in out
+
+
+def test_handle_busy_field_stays_when_no_same_size_free(store, monkeypatch):
+    monkeypatch.setattr(booking_logic, "check_range_free", lambda booked, d, ts, te, fid: fid == 1)
+    fh = LlmBookingFlowHandler()
+    fh.handle({}, "c", "Завтра 16.12", "7")
+    fh.handle({}, "c", "Поле 2 (5x5)", "7")
+    fh.handle({"time_start": "14:00", "time_end": "16:00"}, "c", "14:00-16:00", "7")
+    assert store["d"]["field"] == 2  # never silently switched to the 6x6
+
+
+def test_alternatives_name_each_field():
+    from handlers.base_classes.base_format import BaseFormat
+    out = BaseFormat(h.asker).format_windows_by_field(
+        [_w(2, "12:00", "13:30"), _w(3, "12:00", "16:00")], "kk")
+    assert "Алаң 2 (5x5): 12:00–13:30" in out and "Алаң 3 (5x5): 12:00–16:00" in out

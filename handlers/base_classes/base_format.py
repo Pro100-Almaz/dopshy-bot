@@ -1,3 +1,4 @@
+from handlers.booking_buttons import field_title
 from handlers.base_classes.base_asker import BaseAsker
 
 
@@ -35,7 +36,9 @@ class BaseFormat:
             times = ", ".join(
                 f"{self.fmt_time(s)}–{self.fmt_time(e)}" for s, e in merged
             )
-            lines.append(f"  ⚽ {fmt}: {times}")
+            # two "5x5" lines are indistinguishable without the field number
+            label = field_title(field_id, lang) if field_id is not None else fmt
+            lines.append(f"  ⚽ {label}: {times}")
 
         return "\n".join(lines)
 
