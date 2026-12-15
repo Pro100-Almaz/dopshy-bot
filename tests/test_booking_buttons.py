@@ -68,3 +68,8 @@ def test_field_title_matches_existing_regex():
 def test_cta_url_payload():
     p = json.loads(BaseButton.get_cta_url("Текст", "Забронировать", "https://x/y"))
     assert p["type"] == "cta_url" and p["action"]["parameters"] == {"display_text": "Забронировать", "url": "https://x/y"}
+
+
+def test_unknown_lang_falls_back_to_ru():
+    assert date_buttons(D, {"2026-12-16"}, "en") == ["Завтра 16.12"]
+    assert field_title(2, "en") == "Поле 2 (5x5)"
