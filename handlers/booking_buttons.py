@@ -20,7 +20,7 @@ _DATE_TAP_RE = re.compile(
 def date_buttons(today: date, free_dates: set[str], lang: str) -> list[str]:
     days = [today + timedelta(days=i) for i in range(3)]
     return [f"{word} {d:%d.%m}"
-            for word, d in zip(DATE_WORDS[lang], days) if d.isoformat() in free_dates]
+            for word, d in zip(DATE_WORDS.get(lang, DATE_WORDS["ru"]), days) if d.isoformat() in free_dates]
 
 
 def parse_date_tap(text: str, today: date) -> str | None:
