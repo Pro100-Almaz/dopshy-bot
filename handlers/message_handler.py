@@ -11,6 +11,7 @@ import requests
 from chat.system_prompts.academy_rules import ACADEMY_ADMIN_PHONES
 
 from chat.conversation import append_message, get_history, clear_history
+from chat.system_prompts.sp_1 import INTENT_PROMPT
 from chat.llm import get_ai_response, route_incoming_message, route_trial_message, transcribe_audio
 from handlers.extractor import extract_booking_details
 from handlers.payment.pricing import process_field_prices, fmt_price
@@ -127,6 +128,60 @@ def _confirm_intent(text: str) -> str | None:
 def _infer_confirm_lang(text: str) -> str:
     lower = text.lower()
     return "kk" if any(w in lower for w in _CONFIRM_KK_WORDS) else "ru"
+
+
+def _own_bookings_note(bookings: list[dict]) -> str:
+    """The client's upcoming bookings, for the router and the free-form LLM: payment is
+    confirmed outside the chat (ApiPay, website, admin), so history never shows it."""
+    return (
+        "--- Брони этого клиента (актуальные данные из базы) ---\n"
+        f"{booking.format_user_booking_context(bookings, 'ru')}\n"
+        "Эти брони уже оформлены: не говори клиенту, что брони нет, и не предлагай "
+        "оформить её заново, если он сам не просит ещё одну.\n---"
+    )
+
+
+_ROUTER_OWN_BOOKINGS_RULE = (
+    "\n«Оплатил», «төледім», «чек отправил», «мы уже забронировали», подтверждение или "
+    "вопрос об этой брони → booking_status, а не booking_continue."
+)
+
+_ANOTHER_BOOKING_HINT = {
+    "ru": "Если нужна ещё одна бронь — напишите «забронировать» и дату со временем.",
+    "kk": "Тағы бір бронь керек болса — «брондау» деп, күні мен уақытын жазыңыз.",
+}
+
+
+def _is_about_paid_booking(intent: str, extracted: dict, draft: dict | None,
+                           bookings: list[dict]) -> bool:
+    """True when a "booking data" message is really about a booking already confirmed:
+    a bare «Оплатил», or the date and start time of the client's own slot.
+
+    An explicit booking_new always goes to the flow. With a draft open, only bookings
+    made after it count (the client finished on the website, or the admin booked for
+    them); a draft newer than the booking is a genuine second booking.
+    """
+    if intent not in ("booking_continue", "question_slots"):
+        return False
+    own = [b for b in bookings if b["state"] == "confirmed"
+           and (not draft or b["id"] > draft["id"])]
+    if not own:
+        return False
+    if not any(extracted.get(k) for k in
+               ("date", "time_start", "time_end", "duration_minutes", "field")):
+        return intent == "booking_continue"
+
+    draft = draft or {}
+    day = str(extracted.get("date") or draft.get("date") or "")
+    start = str(extracted.get("time_start") or draft.get("time_start") or "")[:5]
+    end, fmt = extracted.get("time_end"), extracted.get("field")
+    return any(
+        str(b["date"]) == day and str(b["time_start"])[:5] == start
+        and (not end or display_end_time(end) == display_end_time(b["time_end"]))
+        and (not fmt or fmt == b["format"])
+        for b in own
+    )
+
 
 # Distinct user-facing messages per payment_validation rejection code.
 # Format placeholders {paid} and {required} are filled in for the "amount" code.
@@ -721,13 +776,20 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                 _send_flow_reply(channel, sender_id, chat_id, handler, reply)
                 return
 
-            intent, lang = route_incoming_message(history, user_text)
+            own_bookings = booking_repo.get_user_upcoming_bookings(sender_id)
+            own_note = _own_bookings_note(own_bookings) if own_bookings else ""
+            intent, lang = route_incoming_message(
+                history, user_text,
+                prompt=f"{INTENT_PROMPT}\n\n{own_note}{_ROUTER_OWN_BOOKINGS_RULE}" if own_note else None,
+            )
             logger.info("[BOOKING] Intent detection replied, Intent is %s, lang=%s", intent, lang)
 
             free = booking.get_free_windows()
             availability_ctx = booking.format_availability_context(free, lang)
             logger.info("[BOOKING] Injecting availability context (%d free windows) into LLM call", len(free))
             context = f"{availability_ctx}\n\n{context}" if context else availability_ctx
+            if own_note:
+                context = f"{own_note}\n\n{context}"
 
             if intent == 'question_price':
                 send_text_message(channel, sender_id, process_field_prices(lang))
@@ -747,6 +809,14 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     return
                 extracted_data = extract_booking_details(history, user_text)
                 logger.info("[BOOKING] Data Extracted: %s", extracted_data)
+                if _is_about_paid_booking(intent, extracted_data, _ready_draft, own_bookings):
+                    logger.info("[BOOKING] Message is about a confirmed booking — showing it")
+                    reply = (f"{booking.format_user_booking_context(own_bookings, lang)}"
+                             f"\n\n{_ANOTHER_BOOKING_HINT[lang]}")
+                    append_message(chat_id, "user", user_text)
+                    append_message(chat_id, "assistant", reply)
+                    send_text_message(channel, sender_id, reply)
+                    return
                 handler = LlmBookingFlowHandler()
                 reply = handler.handle(extracted_data, chat_id, user_text, sender_id, lang,
                                        channel.provider)
@@ -793,9 +863,10 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
 
             elif intent == 'booking_status':
                 logger.info("[BOOKING] Fetching user's own bookings")
-                bookings = booking_repo.get_user_upcoming_bookings(sender_id)
-                send_text_message(channel, sender_id,
-                                  booking.format_user_booking_context(bookings, lang))
+                reply = booking.format_user_booking_context(own_bookings, lang)
+                append_message(chat_id, "user", user_text)
+                append_message(chat_id, "assistant", reply)
+                send_text_message(channel, sender_id, reply)
                 return
 
             elif intent == 'booking_cancel':
@@ -1168,6 +1239,19 @@ def _refresh_booking_sheet(booking: dict, state: str) -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
+def _already_confirmed_reply(phone: str) -> str | None:
+    """Reply to a receipt whose booking is already confirmed, or None if there is none."""
+    paid = [b for b in booking_repo.get_user_upcoming_bookings(phone) if b["state"] == "confirmed"]
+    if not paid:
+        return None
+    return (
+        "✅ Спасибо! Ваша бронь уже подтверждена.\n"
+        f"{booking.format_user_booking_context(paid, 'ru')}\n\n— — —\n\n"
+        "✅ Рахмет! Броніңіз расталған.\n"
+        f"{booking.format_user_booking_context(paid, 'kk')}"
+    )
+
+
 def _handle_payment_receipt(channel: OutboundChannel, sender_phone: str,
                             media: WhatsAppMedia | None = None) -> None:
     """
@@ -1178,6 +1262,12 @@ def _handle_payment_receipt(channel: OutboundChannel, sender_phone: str,
     booking = booking_repo.get_awaiting_payment_booking(sender_phone)
 
     if not booking:
+        # ApiPay usually confirms the payment before the client sends the PDF.
+        paid_reply = _already_confirmed_reply(sender_phone)
+        if paid_reply:
+            logger.info("[PAYMENT] Document from %s — booking already confirmed", sender_phone)
+            send_text_message(channel, sender_phone, paid_reply)
+            return
         logger.info("[PAYMENT] Document from %s — no awaiting_payment booking found", sender_phone)
         send_text_message(
             channel,
