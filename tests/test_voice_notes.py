@@ -174,6 +174,10 @@ def _setup(monkeypatch, bot_name, audio=b"ogg", transcript=TRANSCRIPT):
 
     monkeypatch.setattr(message_handler, "route_incoming_message", fake_route)
     monkeypatch.setattr(message_handler, "route_trial_message", fake_trial_route)
+    monkeypatch.setattr(message_handler, "get_ai_response",
+                        lambda **kw: (calls.append(("llm",)) or ("Ответ", None)))
+    monkeypatch.setattr(message_handler.booking_repo, "mark_receipt_seen",
+                        lambda phone: calls.append(("receipt_seen", phone)))
     return calls
 
 
@@ -243,9 +247,62 @@ def test_academy_video_still_gets_reply(monkeypatch):
     assert not any(c[0] in ("transcribe", "route") for c in calls)
 
 
-def test_bot1_other_media_gets_text_or_voice_reply(monkeypatch):
+def test_arena_video_still_gets_non_text_reply(monkeypatch):
     calls = _setup(monkeypatch, "dopsy_bot")
-    message_handler.handle_incoming_message(_payload("image"))
+    message_handler.handle_incoming_message(_payload("video"))
 
     assert _sends(calls) == [message_handler._NON_TEXT_REPLY]
     assert "текстовые и голосовые" in message_handler._NON_TEXT_REPLY
+    assert not any(c[0] == "receipt_seen" for c in calls)
+
+
+# --- files (receipts) — ТЗ item 5 -------------------------------------------
+
+def _file(msg_type, caption=None):
+    p = _payload(msg_type)
+    p.text = caption
+    p.media = WhatsAppMedia(id="m2", mime_type="application/pdf" if msg_type == "document"
+                            else "image/jpeg")
+    return p
+
+
+@pytest.mark.parametrize("msg_type", ["document", "image"])
+def test_arena_receipt_without_caption_is_silent(monkeypatch, msg_type):
+    calls = _setup(monkeypatch, "dopsy_bot")
+    message_handler.handle_incoming_message(_file(msg_type))
+
+    assert _sends(calls) == [], "no reply to a file"
+    assert not any(c[0] == "read" for c in calls), "left unread for the admin"
+    assert ("receipt_seen", SENDER) in calls
+    assert not any(c[0] in ("route", "llm") for c in calls)
+
+
+@pytest.mark.parametrize("msg_type", ["document", "image"])
+def test_arena_receipt_caption_is_answered_as_text(monkeypatch, msg_type):
+    calls = _setup(monkeypatch, "dopsy_bot")
+    message_handler.handle_incoming_message(_file(msg_type, "Ертең бос уақыт бар ма?"))
+
+    assert ("route", "Ертең бос уақыт бар ма?") in calls
+    assert len(_sends(calls)) == 1
+    assert ("receipt_seen", SENDER) in calls
+
+
+def test_arena_receipt_seen_failure_still_silent(monkeypatch):
+    calls = _setup(monkeypatch, "dopsy_bot")
+
+    def boom(phone):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(message_handler.booking_repo, "mark_receipt_seen", boom)
+    message_handler.handle_incoming_message(_file("document"))
+    assert _sends(calls) == []
+
+
+@pytest.mark.parametrize("bot_name", ["dopsy_fs_school", "dopsy_boxing"])
+@pytest.mark.parametrize("msg_type", ["document", "image"])
+@pytest.mark.parametrize("caption", [None, "Сколько стоит?"])
+def test_academy_image_and_document_unchanged(monkeypatch, bot_name, msg_type, caption):
+    calls = _setup(monkeypatch, bot_name)
+    message_handler.handle_incoming_message(_file(msg_type, caption))
+
+    assert calls == [], "academy: silent, unread, no receipt tracking"

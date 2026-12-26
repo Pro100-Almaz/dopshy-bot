@@ -113,7 +113,6 @@ def _cancel_expired_bookings():
         return
     try:
         from integrations.repo import booking_repo
-        from integrations import booking_service
         from integrations.sheets import booking_sheets as sheets
         from integrations.sweeper import cancel_expired_row
 
@@ -235,6 +234,18 @@ def _issue_contract_installments() -> None:
         logger.error("[CONTRACT] Installment sweep failed: %s", exc)
 
 
+def _alert_unpaid_receipts() -> None:
+    """A receipt file with no ApiPay payment after ~3 min → one admin alert
+    (integrations/sweeper.py; the claim is atomic, so both workers run it)."""
+    if not config.POSTGRES_DSN:
+        return
+    try:
+        from integrations import sweeper
+        sweeper.alert_unpaid_receipts()
+    except Exception as exc:  # noqa: BLE001 — a housekeeping job must not crash
+        logger.error("[RECEIPT] Alert sweep failed: %s", exc)
+
+
 def _purge_agent_test_orphans() -> None:
     """Delete sandbox rows from console sessions that were never cleaned up.
 
@@ -298,6 +309,11 @@ _scheduler.add_job(
 # (per-booking plans); a minute's granularity is plenty for either.
 _scheduler.add_job(
     _issue_contract_installments,
+    trigger="interval",
+    minutes=1,
+)
+_scheduler.add_job(
+    _alert_unpaid_receipts,
     trigger="interval",
     minutes=1,
 )

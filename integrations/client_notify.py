@@ -449,21 +449,25 @@ def send(to: str | None, key: str, lang: str | None = None, *,
                    label=key, lang=lang) != "failed"
 
 
-def alert_admin(reason: str, client: str, booking: str, details: str = "") -> str:
-    """Tell the admin (ADMIN_ALERT_PHONE) that a booking is being paid by link
-    and needs a person.
+_LINK_ACTION = ("Клиенту отправлена ссылка на оплату аванса. Свяжитесь с клиентом, "
+                "проверьте чек и подтвердите бронь.")
+
+
+def alert_admin(reason: str, client: str, booking: str, details: str = "",
+                action: str = _LINK_ACTION) -> str:
+    """Tell the admin (ADMIN_ALERT_PHONE) that a booking needs a person (paid
+    by link, or a receipt file without an ApiPay payment).
 
     `reason`, `client`, `booking` are also the `admin_alert` template's {{1}},
     {{2}}, {{3}} — three variables in a long fixed text, which is what Meta
-    accepts. `details` only appears in the free-form version.
+    accepts. `action` and `details` only appear in the free-form version.
     Never raises; returns the delivery like `deliver`.
     """
     text = (f"⚠️ Dopsy Arena — нужна помощь администратора.\n"
             f"Что случилось: {reason}.\n"
             f"Клиент: {client}.\n"
             f"Бронь: {booking}.\n\n"
-            f"Клиенту отправлена ссылка на оплату аванса. Свяжитесь с клиентом, "
-            f"проверьте чек и подтвердите бронь.\n{details}").rstrip()
+            f"{action}\n{details}").rstrip()
     logger.warning("[NOTIFY] Админу: %s", text.replace("\n", " | "))
     if not config.ADMIN_ALERT_PHONE:
         logger.error("[NOTIFY] ADMIN_ALERT_PHONE не задан — администратор не уведомлён")

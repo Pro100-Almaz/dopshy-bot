@@ -1,3 +1,5 @@
+import pytest
+
 from integrations.providers.payload import (
     IncomingWhatsAppMessage,
     WhatsAppBusiness,
@@ -36,7 +38,7 @@ def _document_payload() -> IncomingWhatsAppMessage:
     )
 
 
-def test_document_messages_do_not_trigger_receipt_reader_when_disabled(monkeypatch):
+def test_document_is_silent(monkeypatch):
     calls = []
 
     monkeypatch.setattr(message_handler.config, "BOT_CONFIGS", {
@@ -45,22 +47,13 @@ def test_document_messages_do_not_trigger_receipt_reader_when_disabled(monkeypat
             "phone_number_id": "arena-phone-id",
         }
     })
-    monkeypatch.setattr(
-        message_handler.config,
-        "PAYMENT_RECEIPT_RECOGNITION_ENABLED",
-        False,
-    )
     monkeypatch.setattr(message_handler, "is_bot_paused", lambda phone: False)
     monkeypatch.setattr(message_handler, "is_existing_academy_client", lambda phone: False)
+    monkeypatch.setattr(message_handler.booking_repo, "mark_receipt_seen", lambda phone: [])
     monkeypatch.setattr(
         message_handler,
         "mark_as_read",
         lambda channel, message_id: calls.append(("read", message_id)),
-    )
-    monkeypatch.setattr(
-        message_handler,
-        "_handle_payment_receipt",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("receipt reader called")),
     )
     monkeypatch.setattr(
         message_handler,
@@ -70,8 +63,7 @@ def test_document_messages_do_not_trigger_receipt_reader_when_disabled(monkeypat
 
     message_handler.handle_incoming_message(_document_payload())
 
-    assert ("read", "wa-msg-1") in calls
-    assert any(call[0] == "send" and call[2] == message_handler._NON_TEXT_REPLY for call in calls)
+    assert calls == []
 
 
 def test_academy_reset_cancels_existing_trial_draft(monkeypatch):
@@ -127,10 +119,7 @@ def test_academy_reset_cancels_existing_trial_draft(monkeypatch):
     )
 
 
-import pytest
-
-
-def _academy_non_text(monkeypatch, msg_type, receipts_enabled=False):
+def _academy_non_text(monkeypatch, msg_type):
     calls = []
 
     monkeypatch.setattr(message_handler.config, "BOT_CONFIGS", {
@@ -139,22 +128,12 @@ def _academy_non_text(monkeypatch, msg_type, receipts_enabled=False):
             "phone_number_id": "academy-phone-id",
         }
     })
-    monkeypatch.setattr(
-        message_handler.config,
-        "PAYMENT_RECEIPT_RECOGNITION_ENABLED",
-        receipts_enabled,
-    )
     monkeypatch.setattr(message_handler, "is_bot_paused", lambda phone: False)
     monkeypatch.setattr(message_handler, "is_existing_academy_client", lambda phone: False)
     monkeypatch.setattr(
         message_handler,
         "mark_as_read",
         lambda channel, message_id: calls.append(("read", message_id)),
-    )
-    monkeypatch.setattr(
-        message_handler,
-        "_handle_payment_receipt",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("receipt reader called")),
     )
     monkeypatch.setattr(
         message_handler,
@@ -170,9 +149,8 @@ def _academy_non_text(monkeypatch, msg_type, receipts_enabled=False):
 
 
 @pytest.mark.parametrize("msg_type", ["image", "reaction", "sticker", "document"])
-@pytest.mark.parametrize("receipts_enabled", [False, True])
-def test_academy_stays_silent_on_receipts_and_media(monkeypatch, msg_type, receipts_enabled):
-    calls = _academy_non_text(monkeypatch, msg_type, receipts_enabled)
+def test_academy_stays_silent_on_receipts_and_media(monkeypatch, msg_type):
+    calls = _academy_non_text(monkeypatch, msg_type)
 
     # No reply, and left unread so the school admin notices it.
     assert calls == []

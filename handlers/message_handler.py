@@ -721,16 +721,23 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                         msg_type, sender_id, bot_config["name"])
             return
 
+        # Photos / PDFs (often a payment receipt): never answered. Payment is
+        # confirmed only by the ApiPay webhook; an unpaid booking whose file got
+        # no payment within ~3 min alerts the admin (sweeper.alert_unpaid_receipts).
+        # A caption is the client's text and is answered like a typed message.
+        if msg_type in ("image", "document"):
+            try:
+                booking_repo.mark_receipt_seen(sender_id)
+            except Exception:
+                logger.exception("[RECEIPT] Не удалось отметить файл от %s", sender_id)
+            if not (text or "").strip():
+                logger.info("[RECEIPT] %s от %s без подписи — без ответа", msg_type, sender_id)
+                return  # left unread so the admin sees it
+            msg_type = "text"
+
         # Mark as read immediately
         if message_id and not marked_read:
             mark_as_read(channel, message_id)
-
-        # Document = payment receipt — confirm the booking.
-        # Disabled by default while keeping the receipt code available for a
-        # later return to manual PDF validation.
-        if msg_type == "document" and config.PAYMENT_RECEIPT_RECOGNITION_ENABLED:
-            _handle_payment_receipt(channel, sender_id, payload.media)
-            return
 
         # Only handle text messages
         if msg_type not in ["text", "interactive"]:

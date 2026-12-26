@@ -218,6 +218,49 @@ def get_awaiting_payment_booking(phone: str) -> dict | None:
             return dict(row) if row else None
 
 
+def _receipt_phone_keys(phone: str) -> list[str]:
+    """WhatsApp spellings of the sender plus the 8… form a website/manager row may have."""
+    keys = phone_variants(phone)
+    digits = keys[-1].lstrip("+") if keys else ""
+    if len(digits) == 11 and digits.startswith("7"):
+        keys.append("8" + digits[1:])
+    return keys
+
+
+def mark_receipt_seen(phone: str) -> list[int]:
+    """A file (possibly a receipt) came from `phone`: stamp their unpaid
+    bookings once (the first file counts). Returns the ids stamped."""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE bookings SET receipt_seen_at = NOW()
+                 WHERE phone = ANY(%s)
+                   AND state IN ('awaiting_consent', 'awaiting_payment')
+                   AND receipt_seen_at IS NULL AND NOT is_test
+                RETURNING id
+            """, (_receipt_phone_keys(phone),))
+            return [r[0] for r in cur.fetchall()]
+
+
+def claim_receipt_alerts(delay_s: int = 180) -> list[dict]:
+    """Unpaid bookings whose file came in over `delay_s` ago (and within the
+    last hour), not alerted yet — claimed in ONE statement, so two workers or
+    a restart never alert the same booking twice."""
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""
+                UPDATE bookings SET receipt_alerted_at = NOW()
+                 WHERE receipt_alerted_at IS NULL
+                   AND receipt_seen_at < NOW() - make_interval(secs => %s)
+                   AND receipt_seen_at > NOW() - INTERVAL '1 hour'
+                   AND state IN ('awaiting_consent', 'awaiting_payment')
+                   AND NOT is_test
+                RETURNING id, phone, customer_name, date, time_start, time_end,
+                          field, format, state, payment_method
+            """, (delay_s,))
+            return [dict(r) for r in cur.fetchall()]
+
+
 def get_bookings_for_sheet() -> list[dict]:
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:

@@ -25,3 +25,32 @@ def cancel_expired_row(b: dict) -> None:
             clear_history(f"{pid}:{variant}")
         except Exception as exc:
             logger.error("[SWEEPER] clear_history failed for booking %s: %s", b["id"], exc)
+
+
+# A file came in from a client with an unpaid booking (ТЗ item 5): the bot did
+# not answer it; if ApiPay has not confirmed within this long, the admin checks.
+RECEIPT_ALERT_DELAY_SECONDS = 180
+
+
+def alert_unpaid_receipts() -> int:
+    """One admin alert per client whose file got no ApiPay payment within
+    RECEIPT_ALERT_DELAY_SECONDS. The claim is atomic, so both workers may run
+    this. Returns the number of alerts sent."""
+    from integrations import client_notify
+    from integrations.consent_flow import canonical_phone, display_phone
+    from integrations.repo import booking_repo
+
+    by_client: dict[str, list[dict]] = {}
+    for row in booking_repo.claim_receipt_alerts(RECEIPT_ALERT_DELAY_SECONDS):
+        by_client.setdefault(canonical_phone(row["phone"]), []).append(row)
+    for rows in by_client.values():
+        reason = ("клиент прислал файл (возможно чек) по оплате ссылкой"
+                  if any(r.get("payment_method") == "link" for r in rows) else
+                  "клиент прислал файл (возможно чек), оплата через ApiPay за 3 мин не пришла")
+        name = next((r["customer_name"] for r in rows if r.get("customer_name")), None) or "без имени"
+        booking = (f"{client_notify.fmt_slots(rows)} "
+                   f"({', '.join(f'#{r['id']} {r['state']}' for r in rows)})")
+        client_notify.alert_admin(
+            reason, f"{name}, {display_phone(rows[0]['phone'])}", booking,
+            action="Проверьте чек и подтвердите бронь вручную, если оплата есть.")
+    return len(by_client)
