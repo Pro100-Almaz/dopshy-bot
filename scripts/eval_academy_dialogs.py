@@ -31,7 +31,6 @@ os.environ["BOT_ONLY_NUMBERS"] = ""
 import sqlite3  # noqa: E402
 
 import config  # noqa: E402
-from chat import conversation  # noqa: E402
 from handlers import message_handler, whatsapp_client  # noqa: E402
 from integrations import client_notify, test_context  # noqa: E402
 from integrations.providers.payload import (  # noqa: E402
@@ -103,7 +102,10 @@ def new_phone() -> str:
 
 
 def reset(pid: str, phone: str) -> None:
-    conversation.clear_history(f"{pid}:{phone}")
+    # Delete the row rather than clear_history: an emptied row still counts as
+    # activity, and the first message must look like a first contact.
+    with sqlite3.connect(config.CONVERSATION_DB_PATH) as conn:
+        conn.execute("DELETE FROM conversations WHERE chat_id = ?", (f"{pid}:{phone}",))
     bot_pause_repo.set_bot_paused(phone, False)
     agent_test_repo.purge_test_data(phone)
 
