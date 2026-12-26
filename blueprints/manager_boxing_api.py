@@ -240,7 +240,8 @@ def list_academy_users():
             "experience",
             "school_shift",
         ],
-        "users": [_serialize(_academy_user(user)) for user in users],
+        # Archived rows are filtered out above, so archived_at is null (not _serialize's "") per the contract.
+        "users": [{**_serialize(_academy_user(user)), "archived_at": None} for user in users],
     })
 
 

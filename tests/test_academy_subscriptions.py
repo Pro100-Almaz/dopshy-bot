@@ -117,6 +117,24 @@ def test_create_and_list_trainer_scoped_by_sport(client):
     assert client.post("/api/football/trainers", json={"full_name": " "}, headers=_HDR).status_code == 422
 
 
+def test_trainer_name_must_be_unique_in_sport(client):
+    first = client.post("/api/football/trainers", json={"full_name": "SUBT Dup"}, headers=_HDR).get_json()["data"]
+    _trainer(sport=None, name="SUBT Anysport")
+    for name in (" subt dup ", "SUBT ANYSPORT"):
+        r = client.post("/api/football/trainers", json={"full_name": name}, headers=_HDR)
+        assert r.status_code == 409 and r.get_json()["code"] == "TRAINER_EXISTS", name
+        assert r.get_json()["field"] == "full_name"
+    # Another sport may reuse a sport-bound name, but not a NULL-sport one.
+    assert client.post("/api/boxing/trainers", json={"full_name": "SUBT Dup"}, headers=_HDR).status_code == 201
+    assert client.post("/api/boxing/trainers", json={"full_name": "subt anysport"}, headers=_HDR).status_code == 409
+    other = client.post("/api/football/trainers", json={"full_name": "SUBT Other"}, headers=_HDR).get_json()["data"]
+    r = client.patch(f"/api/football/trainers/{other['id']}", json={"full_name": "Subt Dup"}, headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "TRAINER_EXISTS"
+    # Renaming to its own name (case change) is fine.
+    r = client.patch(f"/api/football/trainers/{first['id']}", json={"full_name": "SUBT DUP"}, headers=_HDR)
+    assert r.status_code == 200 and r.get_json()["data"]["full_name"] == "SUBT DUP"
+
+
 def test_catalog_crud_subscription_and_discount_types(client):
     r = client.post("/api/boxing/subscription-types",
                     json={"name": "SUBT Pro", "audience": "adult", "duration_months": 2, "price": 99000},
@@ -387,7 +405,7 @@ def test_confirm_payment_activates_and_sets_subscribed(client, today):
     assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
     # Confirming twice is rejected.
     r = client.post(f"/api/football/subscriptions/{sub['id']}/confirm-payment", json={}, headers=_HDR)
-    assert r.status_code == 400
+    assert r.status_code == 409 and r.get_json()["code"] == "ALREADY_CONFIRMED"
     # Wrong sport path is a 404.
     assert client.post(f"/api/boxing/subscriptions/{sub['id']}/freeze", json={"reason": "x"},
                        headers=_HDR).status_code == 404
@@ -436,7 +454,7 @@ def test_freeze_unfreeze_adds_frozen_days(client, today):
     assert client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={},
                        headers=_HDR).status_code == 422
     assert client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "x"},
-                       headers=_HDR).status_code == 400
+                       headers=_HDR).status_code == 409
 
 
 def test_extend_while_frozen_then_unfreeze(client, today):
@@ -710,3 +728,4 @@ def test_manager_academy_users_excludes_archived(client):
     users = client.get("/api/manager/academy_users?group_type=football", headers=_HDR).get_json()["data"]["users"]
     names = {u["name"] for u in users}
     assert "SUBT kept" in names and "SUBT gone" not in names, (kept, gone)
+    assert all("archived_at" in u and u["archived_at"] is None for u in users), users

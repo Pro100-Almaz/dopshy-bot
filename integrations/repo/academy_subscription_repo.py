@@ -83,6 +83,27 @@ def _get(kind: str, item_id: int, sport: str) -> dict | None:
             return dict(row) if row else None
 
 
+def _check_trainer_name(cur, kind: str, sport: str, data: dict, item_id: int | None = None) -> None:
+    """409 TRAINER_EXISTS if another trainer of the sport (or a NULL-sport one) has the name.
+
+    Checked in code, not by a unique index: prod data may already hold duplicates.
+    """
+    if kind != "trainers" or "full_name" not in data:
+        return
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('academy_trainers'))")  # serialize trainer name writes
+    cur.execute(
+        f"""
+        SELECT 1 FROM academy_trainers
+        WHERE {_sport_clause(kind)} AND id IS DISTINCT FROM %s AND lower(btrim(full_name)) = lower(btrim(%s))
+        LIMIT 1
+        """,
+        (sport, item_id, data["full_name"]),
+    )
+    if cur.fetchone():
+        raise SubscriptionError("TRAINER_EXISTS", "full_name: a trainer with this name already exists.", 409,
+                                "full_name")
+
+
 def _create(kind: str, sport: str, fields: dict) -> dict:
     table, cols, _, _ = _CATALOGS[kind]
     data = {k: v for k, v in fields.items() if k in cols}
@@ -91,6 +112,7 @@ def _create(kind: str, sport: str, fields: dict) -> dict:
     marks = ", ".join(["%s"] * len(data))
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            _check_trainer_name(cur, kind, sport, data)
             cur.execute(f"INSERT INTO {table} ({names}) VALUES ({marks}) RETURNING *", list(data.values()))
             return dict(cur.fetchone())
 
@@ -105,6 +127,7 @@ def _update(kind: str, item_id: int, sport: str, fields: dict) -> dict | None:
         sets += ", updated_at = NOW()"
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            _check_trainer_name(cur, kind, sport, data, item_id)
             cur.execute(
                 f"UPDATE {table} SET {sets} WHERE id = %s AND {_sport_clause(kind)} RETURNING *",
                 [*data.values(), item_id, sport],
@@ -436,8 +459,8 @@ def list_subscriptions(sport: str, status: str | None = None) -> list[dict]:
             return _with_events(cur, [dict(r) for r in cur.fetchall()])
 
 
-def _transition(subscription_id: int, allowed: tuple[str, ...], apply) -> dict:
-    """Lock the row, check its status, run `apply(cur, row)`, recompute `subscribed`."""
+def _transition(subscription_id: int, allowed: tuple[str, ...], apply, wrong_state: str = "INVALID_STATE") -> dict:
+    """Lock the row, check its status (409 `wrong_state` otherwise), run `apply(cur, row)`, recompute `subscribed`."""
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("SELECT * FROM academy_subscriptions WHERE id = %s FOR UPDATE", (subscription_id,))
@@ -446,7 +469,7 @@ def _transition(subscription_id: int, allowed: tuple[str, ...], apply) -> dict:
                 raise SubscriptionError("NOT_FOUND", "Subscription not found.", 404)
             if row["status"] not in allowed:
                 raise SubscriptionError(
-                    "INVALID", f"Subscription is {row['status']}; allowed from: {', '.join(allowed)}.", 400
+                    wrong_state, f"Subscription is {row['status']}; allowed from: {', '.join(allowed)}.", 409
                 )
             apply(cur, row)
     recompute_subscribed(row["user_id"])
@@ -466,7 +489,7 @@ def confirm_payment(subscription_id: int, actor) -> dict:
         )
         _insert_event(cur, row["id"], "payment_confirmed", actor)
 
-    return _transition(subscription_id, ("pending_payment",), apply)
+    return _transition(subscription_id, ("pending_payment",), apply, wrong_state="ALREADY_CONFIRMED")
 
 
 def cancel(subscription_id: int, reason, actor) -> dict:

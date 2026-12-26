@@ -212,7 +212,8 @@ def test_frozen_cannot_be_cancelled_or_confirmed(client, today):
     client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "a"}, headers=_HDR)
     for action, body in (("cancel", {"reason": "x"}), ("confirm-payment", {}), ("freeze", {"reason": "x"})):
         r = client.post(f"/api/football/subscriptions/{sub['id']}/{action}", json=body, headers=_HDR)
-        assert r.status_code == 400 and r.get_json()["code"] == "INVALID", action
+        code = "ALREADY_CONFIRMED" if action == "confirm-payment" else "INVALID_STATE"
+        assert r.status_code == 409 and r.get_json()["code"] == code, action
 
 
 def test_extend_must_not_overlap_next_subscription(client, today):

@@ -139,7 +139,7 @@ def _catalog_routes(kind: str, path: str) -> None:
         fields, message = _catalog_fields(kind, _body(), creating=True)
         if message:
             return _validation(message)
-        return _ok(_serialize(create_fn(sport, **fields)), 201)
+        return _repo_call(create_fn, sport, **fields, status=201)
 
     def do_update(sport: str, item_id: int):
         if err := _bad_sport(sport):
@@ -147,7 +147,10 @@ def _catalog_routes(kind: str, path: str) -> None:
         fields, message = _catalog_fields(kind, _body(), creating=False)
         if message:
             return _validation(message)
-        row = update_fn(item_id, sport, **fields)
+        try:
+            row = update_fn(item_id, sport, **fields)
+        except repo.SubscriptionError as exc:
+            return _exc(exc)
         return _ok(_serialize(row)) if row else _not_found()
 
     academy_subscription_api.add_url_rule(f"/api/<string:sport>/{path}", f"list_{kind}", do_list, methods=["GET"])
