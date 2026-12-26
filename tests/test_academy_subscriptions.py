@@ -464,8 +464,8 @@ def test_cancel_requires_reason(client, today):
     r = client.post(url, json={"reason": "refund", "actor": _ADMIN}, headers=_HDR)
     assert r.status_code == 200 and r.get_json()["data"]["subscription"]["status"] == "cancelled"
     assert r.get_json()["data"]["subscription"]["events"][-1]["reason"] == "refund"
-    # The only subscription is cancelled → student is unmanaged again, flag left as is.
-    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
+    # Payment was confirmed once → student stays managed; cancelling the only subscription clears the flag.
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is False
 
 
 def test_recompute_leaves_students_without_subscriptions_untouched(client, today):

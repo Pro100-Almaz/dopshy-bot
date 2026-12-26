@@ -209,10 +209,10 @@ def _actor(actor) -> tuple[str | None, str | None]:
     return actor.get("email"), actor.get("name")
 
 
-def _reason(reason) -> str:
+def _reason(reason, field: str | None = None) -> str:
     text = reason.strip() if isinstance(reason, str) else ""
     if not 1 <= len(text) <= REASON_MAX:
-        raise _validation(f"reason is required (1..{REASON_MAX} characters).")
+        raise _validation(f"{field or 'reason'} is required (1..{REASON_MAX} characters).", field)
     return text
 
 
@@ -286,11 +286,14 @@ def _check_overlap(cur, user_id: int, start: date, end: date, exclude_id: int | 
     """409 if [start, end) overlaps another non-cancelled subscription of the student.
 
     Back-to-back is fine: a renewal may start on the previous end date.
+    A single-day subscription (end == start) counts as [start, start + 1 day).
     """
+    end = max(end, start + timedelta(days=1))
     cur.execute(
         """
         SELECT 1 FROM academy_subscriptions
-        WHERE user_id = %s AND id IS DISTINCT FROM %s AND status <> 'cancelled' AND start_date < %s AND end_date > %s
+        WHERE user_id = %s AND id IS DISTINCT FROM %s AND status <> 'cancelled'
+          AND start_date < %s AND GREATEST(end_date, start_date + 1) > %s
         LIMIT 1
         """,
         (user_id, exclude_id, end, start),
@@ -336,7 +339,7 @@ def create_subscription(
     if payment_method not in PAYMENT_METHODS:
         raise _validation(f"payment_method must be one of {', '.join(PAYMENT_METHODS)}.")
     # The amount itself is validated in quote().
-    custom_discount_reason = _reason(custom_discount_reason) if custom_discount_amount is not None else None
+    custom_discount_reason = _reason(custom_discount_reason, field="custom_discount_reason") if custom_discount_amount is not None else None
     if comment is not None and not comment.strip():
         comment = None  # an empty textarea means "no comment"
     if comment is not None and len(comment.strip()) > COMMENT_MAX:
@@ -517,9 +520,9 @@ def unfreeze(subscription_id: int, reason, actor) -> dict:
 def recompute_subscribed(user_id: int | None = None) -> None:
     """Mirror subscriptions into academy_users.subscribed (+ that student's trials).
 
-    Only students with at least one active/frozen subscription (payment confirmed) are
-    touched; everyone else keeps the manual flag (all pre-launch subscribers, also while
-    their first renewal waits in pending_payment).
+    Only students with at least one subscription whose payment was ever confirmed are
+    touched (also after that subscription is cancelled); everyone else keeps the manual
+    flag (all pre-launch subscribers, also while their first renewal waits in pending_payment).
     subscribed = an active/frozen subscription with end_date >= today exists.
     """
     with _conn() as conn:
@@ -534,7 +537,7 @@ def recompute_subscribed(user_id: int | None = None) -> None:
                 FROM academy_users u
                 WHERE EXISTS (
                     SELECT 1 FROM academy_subscriptions s
-                    WHERE s.user_id = u.id AND s.status IN ('active', 'frozen')
+                    WHERE s.user_id = u.id AND s.payment_confirmed_at IS NOT NULL
                 )
                   AND (%s::int IS NULL OR u.id = %s)
                 """,

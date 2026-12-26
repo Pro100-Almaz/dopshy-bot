@@ -2,12 +2,9 @@
 """Independent tester, round 3: more trust-boundary and date edge cases.
 
 Reuses the EDGT fixtures/helpers of test_academy_subscriptions_edge (rows tagged EDGT, wiped in teardown).
-Tests marked xfail(strict=True) document a defect reported to the implementer.
 """
 
 import base64
-
-import pytest
 
 from integrations.repo import academy_subscription_repo as repo
 from tests.test_academy_subscriptions_edge import (  # noqa: F401  (fixtures)
@@ -97,7 +94,6 @@ def test_overlap_counts_pending_but_not_cancelled(client, today):
     assert _create(client, student_id, group_id, start_date="2027-02-01").status_code == 201
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a zero-length subscription (end_date == start_date) never overlaps")
 def test_zero_length_subscription_still_blocks_same_dates(client, today):
     group_id = _group()
     student_id = _student(group_id)
@@ -109,7 +105,6 @@ def test_zero_length_subscription_still_blocks_same_dates(client, today):
 # ---------------------------------------------------------------- recompute / subscribed
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: cancelling the only confirmed subscription leaves subscribed=TRUE")
 def test_cancel_after_confirm_clears_subscribed(client, today):
     group_id = _group()
     student_id = _student(group_id)
@@ -178,7 +173,6 @@ def test_price_fields_and_status_in_body_ignored(client, today):
     assert sub["created_by_email"] == _ACTOR["email"] and sub["end_date"] == "2027-02-10"
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: missing custom_discount_reason reports field='reason'")
 def test_custom_discount_without_reason_points_at_reason_field(client, today):
     group_id = _group()
     r = _create(client, _student(group_id), group_id, custom_discount_amount=1000, actor_is_admin=True)
