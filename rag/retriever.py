@@ -31,6 +31,9 @@ def _scope_filter(bot_name: str | None) -> dict | None:
 # edits to documents/ take effect without re-ingesting or restarting.
 _FULL_CONTEXT_PREFIXES: dict[str, tuple[str, ...]] = {
     "dopsy_boxing": ("academy_boxing_", "academy_shared_"),
+    # ~26 KB in full; similarity search returned nothing when the production
+    # collection was never re-ingested with the academy scopes.
+    "dopsy_fs_school": ("academy_football_", "academy_shared_"),
 }
 
 

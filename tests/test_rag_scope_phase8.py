@@ -52,7 +52,7 @@ def test_boxing_bot_gets_full_boxing_and_shared_docs(tmp_path, monkeypatch):
     assert "05_faq_and_short_answers.md" not in context
 
 
-def test_other_bots_still_use_vector_search(tmp_path, monkeypatch):
+def test_arena_bot_still_uses_vector_search(tmp_path, monkeypatch):
     _write_docs(tmp_path)
     monkeypatch.setattr(retriever.config, "DOCUMENTS_PATH", str(tmp_path))
     calls = []
@@ -65,11 +65,25 @@ def test_other_bots_still_use_vector_search(tmp_path, monkeypatch):
     monkeypatch.setattr(retriever, "_load_store", lambda: FakeStore())
 
     assert retriever.retrieve_context("q", bot_name="dopsy_bot") == ""
-    assert retriever.retrieve_context("q", bot_name="dopsy_fs_school") == ""
-    assert calls == [
-        retriever._scope_filter("dopsy_bot"),
-        retriever._scope_filter("dopsy_fs_school"),
-    ]
+    assert calls == [retriever._scope_filter("dopsy_bot")]
+
+
+def test_football_bot_gets_full_football_and_shared_docs(tmp_path, monkeypatch):
+    for name in ("academy_football_faq.md", "academy_shared_x.md",
+                 "academy_football_voucher_y.md", "academy_boxing_z.md"):
+        (tmp_path / name).write_text(f"content of {name}", encoding="utf-8")
+    monkeypatch.setattr(retriever.config, "DOCUMENTS_PATH", str(tmp_path))
+    monkeypatch.setattr(
+        retriever, "_load_store",
+        lambda: (_ for _ in ()).throw(AssertionError("vector store must not be used")),
+    )
+
+    context = retriever.retrieve_context("сколько стоит?", bot_name="dopsy_fs_school")
+
+    assert "content of academy_football_faq.md" in context
+    assert "content of academy_shared_x.md" in context
+    assert "voucher" not in context
+    assert "boxing" not in context
 
 
 class _BrokenFilterStore:
@@ -84,6 +98,9 @@ class _BrokenFilterStore:
 
 
 def test_academy_bot_never_falls_back_to_unscoped_search(monkeypatch):
+    # Both academies read their docs in full today; the guard stays for a
+    # bot that goes back to similarity search.
+    monkeypatch.setattr(retriever, "_FULL_CONTEXT_PREFIXES", {})
     store = _BrokenFilterStore()
     monkeypatch.setattr(retriever, "_load_store", lambda: store)
 
