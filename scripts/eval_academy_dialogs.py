@@ -98,7 +98,9 @@ _serial = iter(range(1, 10000))
 
 
 def new_phone() -> str:
-    return f"+7700000{next(_serial):04d}"
+    # Digits only, like the agent-test console: rows are stored that way, and
+    # purge_test_data matches the phone exactly.
+    return f"7{config.CONSOLE_TEST_NATIONAL_PREFIX}{next(_serial):04d}"
 
 
 def reset(pid: str, phone: str) -> None:
