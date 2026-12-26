@@ -267,15 +267,17 @@ _GROUPS = [
 
 def test_week_schedule_summary_groups_days_by_time(monkeypatch):
     from integrations import trial
-    monkeypatch.setattr(trial.academy_repo, "get_groups_info", lambda bot_name: _GROUPS)
+    monkeypatch.setattr(trial.academy_repo, "get_groups_info", lambda bot_name, audience=None: _GROUPS)
     text = trial.format_week_schedule_summary("dopsy_fs_school", "ru")
-    assert "• Group 2019-2020: Вт, Чт 16:00–17:15; Сб 09:30–10:45" in text
-    monkeypatch.setattr(trial.academy_repo, "get_groups_info", lambda bot_name: [])
+    assert "• Group 2019-2020: Вт, Чт 16:00–17:15; Сб 09:30–10:45" in trial.format_week_schedule_summary("dopsy_boxing", "ru")
+    # football takes no trials on Saturday, so the summary leaves it out
+    assert "• Group 2019-2020: Вт, Чт 16:00–17:15" in text and "Сб" not in text
+    monkeypatch.setattr(trial.academy_repo, "get_groups_info", lambda bot_name, audience=None: [])
     assert trial.format_week_schedule_summary("dopsy_fs_school", "ru") == ""
 
 
 def test_schedule_question_without_weekday_answers_from_db(academy, monkeypatch):
-    monkeypatch.setattr(message_handler.trial.academy_repo, "get_groups_info", lambda bot_name: _GROUPS)
+    monkeypatch.setattr(message_handler.trial.academy_repo, "get_groups_info", lambda bot_name, audience=None: _GROUPS)
     academy["intent"] = ("question_schedule", "ru")
     message_handler.handle_incoming_message(_text("Во сколько проходят тренировки?"))
     assert "16:00–17:15" in academy["sent"][0]

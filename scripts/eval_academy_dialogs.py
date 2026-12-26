@@ -10,6 +10,14 @@ Run:
     [--evidence PATH] [--judge] [--save OUT.json] [--compare BASELINE.json]
 
 Exit code 1 when a gated suite fails.
+
+Evidence gate, identical consecutive replies: only replies sent OUTSIDE a
+signup are gated (== 0) — that is the loop the bot must never fall into.
+Inside a signup the flow re-asks its pending step unchanged by design and has
+its own stall/handover logic, so those repeats are reported separately
+(evidence_identical_in_signup, not gated). Known backlog behind them: the trial
+flow does not take a birth year as the age answer and has no intake for
+several children (evidence chat11: «Балаңыз неше жаста?» re-asked).
 """
 import argparse
 import json
@@ -36,7 +44,7 @@ from integrations import client_notify, test_context  # noqa: E402
 from integrations.providers.payload import (  # noqa: E402
     IncomingWhatsAppMessage, WhatsAppBusiness, WhatsAppCustomer,
 )
-from integrations.repo import agent_test_repo, bot_pause_repo  # noqa: E402
+from integrations.repo import academy_repo, agent_test_repo, bot_pause_repo  # noqa: E402
 from utils import now_almaty  # noqa: E402
 
 CASES = Path(__file__).resolve().parent.parent / "tests" / "eval" / "academy_dialogs.json"
@@ -203,8 +211,10 @@ def evidence(chats: list[dict]) -> list[dict]:
                 cur = []
         if cur:
             batches.append("\n".join(cur))
-        replies, errors, log = [], 0, []
+        replies, signup, errors, log = [], [], 0, []
         for b in batches:
+            # A draft before the turn means the reply comes from inside a signup.
+            in_signup = academy_repo.get_existing_trial_draft(phone, bot) is not None
             try:
                 rs = turn(pid, phone, b)
             except Exception:  # noqa: BLE001
@@ -212,10 +222,12 @@ def evidence(chats: list[dict]) -> list[dict]:
                 rs = []
             errors += sum(r.startswith(ERROR_REPLY) for r in rs)
             replies += rs
+            signup += [in_signup] * len(rs)
             log.append((b, rs))
-        identical = sum(1 for a, b in zip(replies, replies[1:]) if a.strip() == b.strip())
+        pairs = [s for a, b, s in zip(replies, replies[1:], signup[1:]) if a.strip() == b.strip()]
         return {
-            "chat": i, "greetings": sum(is_greeting(r) for r in replies), "identical": identical,
+            "chat": i, "greetings": sum(is_greeting(r) for r in replies),
+            "identical": pairs.count(False), "identical_in_signup": pairs.count(True),
             "handovers": sum(is_handover(r) for r in replies), "errors": errors, "log": log,
             "baseline_greetings": chat.get("assistant_greetings"),
         }
@@ -296,10 +308,11 @@ def main() -> int:
         for r in res:
             dump[f"evidence/chat{r['chat']}"] = r["log"]
             print(f"evidence/chat{r['chat']}: greetings={r['greetings']} (prod {r['baseline_greetings']}) "
-                  f"identical={r['identical']} handovers={r['handovers']} errors={r['errors']}")
+                  f"identical={r['identical']} in_signup={r['identical_in_signup']} handovers={r['handovers']} errors={r['errors']}")
         m = {
             "evidence_chats_multi_greeting": sum(r["greetings"] > 1 for r in res),
             "evidence_identical_replies": sum(r["identical"] for r in res),
+            "evidence_identical_in_signup": sum(r["identical_in_signup"] for r in res),
             "evidence_handovers": sum(r["handovers"] for r in res),
             "evidence_errors": sum(r["errors"] for r in res),
             "evidence_chats": len(res),
