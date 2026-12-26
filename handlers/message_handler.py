@@ -1161,18 +1161,19 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     return
                 # No weekday named: the whole week by group, from the DB — the
                 # docs hold no class times and the LLM must not invent them.
-                # A birth year in the question narrows it to that year's groups.
-                year = re.search(r"\b(20(?:0[5-9]|1\d|2[0-5]))\b", user_text or "")
+                # Birth years in the question narrow it to those years' groups.
+                years = {int(y) for y in re.findall(r"\b(20(?:0[5-9]|1\d|2[0-5]))\b", user_text or "")}
                 summary = "" if (weekdays or fitting_ctx) else trial.format_week_schedule_summary(
-                    bot_name, trial_lang, int(year.group(1)) if year else None,
+                    bot_name, trial_lang, years or None,
                 )
                 if summary:
                     summary = _with_pending(summary, pending or _TRIAL_INVITE[trial_lang])
                     last_bot = next((m.get("content") for m in reversed(history or [])
                                      if m.get("role") == "assistant"), "")
-                    # Already sent: a follow-up the summary can't narrow goes
-                    # to the LLM rather than tripping the identical-reply guard.
-                    if _norm(summary) != _norm(last_bot):
+                    # Already sent within 24h: a follow-up the summary can't
+                    # narrow goes to the LLM rather than tripping the
+                    # identical-reply guard (which only runs inside 24h).
+                    if may_greet or _norm(summary) != _norm(last_bot):
                         academy_reply(summary)
                         return
 

@@ -1,7 +1,7 @@
 """Tester round 3: edges of 8cbfde1 (address strip only before «!», birth-year
 narrowing of the week summary, «already sent → LLM» fallback).
 
-strict xfail = a defect found this round, left for the implementer.
+The round-3 defects are fixed (xfail markers removed in round 4).
 """
 from datetime import timedelta
 
@@ -26,7 +26,6 @@ _TWO_YEARS = [
 ]
 
 
-@pytest.mark.xfail(strict=True, reason="«, <Capitalised word>!» is taken for a name even when it is the answer")
 @pytest.mark.parametrize("reply, expected", [
     ("Здравствуйте, Да! Можно прийти в субботу", "Да! Можно прийти в субботу"),
     ("Сәлеметсіз бе, Иә! Болады", "Иә! Болады"),
@@ -56,7 +55,6 @@ def test_kk_schedule_with_birth_year_is_narrowed_and_not_greeted(academy, monkey
     assert academy["paused"] == []
 
 
-@pytest.mark.xfail(strict=True, reason="only the first birth year in the question is used")
 def test_schedule_with_two_birth_years_lists_both(academy, monkeypatch):
     monkeypatch.setattr(message_handler.trial.academy_repo, "get_groups_info",
                         lambda bot_name, audience=None: _TWO_YEARS)
@@ -77,7 +75,6 @@ def test_birth_year_without_a_group_goes_to_the_llm_without_db_times(academy, mo
     assert "Group 2019" not in academy["contexts"][0] and "16:00" not in academy["contexts"][0]
 
 
-@pytest.mark.xfail(strict=True, reason="«already sent → LLM» ignores the 24h window: next day the DB answer is skipped")
 def test_same_schedule_question_next_day_answers_from_db(academy, monkeypatch):
     monkeypatch.setattr(message_handler.trial.academy_repo, "get_groups_info",
                         lambda bot_name, audience=None: _GROUPS)

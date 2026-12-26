@@ -332,13 +332,13 @@ def format_weekday_schedule(classes: list[dict], lang: str = "ru") -> str:
     return "\n".join(lines)
 
 
-def format_week_schedule_summary(bot_name: str, lang: str = "ru", birth_year: int | None = None) -> str:
+def format_week_schedule_summary(bot_name: str, lang: str = "ru", birth_years: set[int] | None = None) -> str:
     """One line per group: its days and times for the whole week.
 
     For «во сколько тренировки?» with no weekday named — a real answer from
     the DB instead of «зависит от группы». Only what a trial would offer:
-    children's groups, trial weekdays, not full; with `birth_year`, only that
-    year's groups.
+    children's groups, trial weekdays, not full; with `birth_years`, only groups
+    for any of those years.
     """
     weekday_names = _WEEKDAY_KK if lang == "kk" else _WEEKDAY_RU
     by_group: dict[str, dict[str, list[int]]] = {}
@@ -347,8 +347,8 @@ def format_week_schedule_summary(bot_name: str, lang: str = "ru", birth_year: in
             continue
         if c.get("max_cap") is not None and int(c.get("curr_cap") or 0) >= int(c["max_cap"]):
             continue
-        years = [int(y) for y in (c.get("birth_years") or [])]
-        if birth_year and years and birth_year not in years:
+        years = {int(y) for y in (c.get("birth_years") or [])}
+        if birth_years and years and not (birth_years & years):
             continue
         name = c.get("group_name") or f"#{c.get('group_id')}"
         span = f"{fmt_hhmm(c['time_start'])}–{fmt_hhmm(c['time_end'])}"

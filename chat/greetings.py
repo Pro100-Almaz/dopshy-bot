@@ -36,7 +36,9 @@ _LEADING = re.compile(
     r")(?!\w)"
     # An optional address, only before «!»: «Здравствуйте, Айгерим! …» — a
     # «, Да, …» / «, Понедельник, …» after the hello is the answer itself.
-    r"(?:[,\s]+(?-i:[A-ZА-ЯЁӘІҢҒҮҰҚӨҺ])[\w-]*\s*(?=!))?",
+    # «Да!» / «Иә!» there is the answer too, not a name.
+    r"(?:[,\s]+(?!(?:да|нет|иә|ия|жоқ|хорошо|жақсы|конечно|әрине|ок|окей)\b)"
+    r"(?-i:[A-ZА-ЯЁӘІҢҒҮҰҚӨҺ])[\w-]*\s*(?=!))?",
     re.I,
 )
 _STRIP_CHARS = set(" \t\n!.,:;-—–)")
