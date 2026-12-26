@@ -358,3 +358,15 @@ def delete_student(sport: str, student_id: int):
     except repo.SubscriptionError as exc:
         return _err(exc.code, exc.message, exc.status)
     return "", 204
+
+
+# ---------------------------------------------------------------- academy clients
+
+
+@academy_subscription_api.patch("/api/<string:sport>/clients/<string:phone>")
+def patch_client(sport: str, phone: str):
+    if err := _bad_sport(sport):
+        return err
+    body = _body()
+    fields = {k: body[k] for k in ("parent_name", "new_phone") if k in body}
+    return _repo_call(repo.update_client, sport, phone, body.get("actor"), **fields)

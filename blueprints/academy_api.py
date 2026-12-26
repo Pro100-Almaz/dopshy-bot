@@ -564,6 +564,29 @@ def patch_trial_subscribed(sport: str, trial_id: int):
     return _ok({"trial": _trial(trial)})
 
 
+_PROFILE_KEYS = ("parent_name", "child_birth_date")
+
+
+def _profile_fields(body: dict) -> tuple[dict, tuple | None]:
+    """parent_name / child_birth_date (YYYY-MM-DD, or null to clear)."""
+    fields = {}
+    try:
+        if "parent_name" in body:
+            fields["parent_name"] = academy_subscription_repo.clean_parent_name(body["parent_name"])
+    except academy_subscription_repo.SubscriptionError as exc:
+        return {}, _unprocessable(exc.message)
+    if "child_birth_date" in body:
+        raw = body["child_birth_date"]
+        try:
+            value = date.fromisoformat(raw) if raw not in (None, "") else None
+        except (TypeError, ValueError):
+            return {}, _unprocessable("child_birth_date must be a YYYY-MM-DD date.")
+        if value is not None and not 1900 <= value.year <= 2100:
+            return {}, _unprocessable("child_birth_date must be between 1900 and 2100.")
+        fields["child_birth_date"] = value
+    return fields, None
+
+
 @academy_api.patch("/api/<string:sport>/students/<int:student_id>")
 def patch_student(sport: str, student_id: int):
     group_type, error = _sport_arg(sport)
@@ -572,22 +595,30 @@ def patch_student(sport: str, student_id: int):
     if not academy_repo.user_belongs_to_type(student_id, group_type):
         return _not_found("Student not found.")
     body = request.get_json(silent=True) or {}
-    patch, payload_error = normalize_user_payload(body, creating=False)
-    if payload_error:
-        return _invalid(payload_error)
-    _, group_error = _validate_student_group(patch, group_type)
-    if group_error:
-        return group_error
+    profile, error = _profile_fields(body)
+    if error:
+        return error
+    rest = {k: v for k, v in body.items() if k not in (*_PROFILE_KEYS, "actor", "actor_is_admin")}
+    before = academy_subscription_repo.student_snapshot(student_id) or {}
 
-    try:
-        student = academy_repo.update_user(student_id, **patch)
-    except psycopg2.errors.UniqueViolation:
-        return _conflict("Student already exists for this phone, name, and group.")
-    if not student:
-        return _not_found("Student not found.")
+    if rest or not profile:
+        patch, payload_error = normalize_user_payload(rest, creating=False)
+        if payload_error:
+            return _invalid(payload_error)
+        _, group_error = _validate_student_group(patch, group_type)
+        if group_error:
+            return group_error
+        try:
+            student = academy_repo.update_user(student_id, **patch)
+        except psycopg2.errors.UniqueViolation:
+            return _conflict("Student already exists for this phone, name, and group.")
+        if not student:
+            return _not_found("Student not found.")
+    academy_subscription_repo.update_student_profile(student_id, **profile)
+    academy_subscription_repo.log_student_changes(student_id, before, body.get("actor"))
 
     refresh_all_trials()
-    return _ok({"student": _student(student)})
+    return _ok({"student": _student(academy_repo.get_user_by_id(student_id))})
 
 
 @academy_api.patch("/api/<string:sport>/students/<int:student_id>/subscribed")

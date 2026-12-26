@@ -784,6 +784,135 @@ def delete_student(student_id: int, actor_is_admin: bool) -> None:
         academy_attachments.delete(name)
 
 
+# ---------------------------------------------------------------- academy clients
+
+_UNSET = object()
+PARENT_NAME_MAX = 200
+
+
+def _audit(cur, entity: str, entity_id, field: str, old, new, actor) -> None:
+    email, name = _actor(actor)
+    cur.execute(
+        """
+        INSERT INTO academy_client_changes (entity, entity_id, field, old_value, new_value, actor_email, actor_name)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (entity, str(entity_id), field, None if old is None else str(old), None if new is None else str(new),
+         email, name),
+    )
+
+
+def clean_parent_name(value) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise _validation("parent_name must be a string.")
+    value = (value or "").strip() or None
+    if value and len(value) > PARENT_NAME_MAX:
+        raise _validation(f"parent_name must be at most {PARENT_NAME_MAX} characters.")
+    return value
+
+
+def update_client(sport: str, phone: str, actor, parent_name=_UNSET, new_phone=None) -> dict:
+    """Edit an academy client (the parent behind `phone`) in one transaction.
+
+    parent_name applies to every student with that phone in this sport. new_phone is the
+    same person, so it moves everywhere: academy_users (all sports), academy_trials,
+    academy_payments and customers. 409 PHONE_TAKEN if the new phone belongs to anyone else.
+    """
+    if parent_name is _UNSET and new_phone is None:
+        raise _validation("parent_name or new_phone is required.")
+    if parent_name is not _UNSET:
+        parent_name = clean_parent_name(parent_name)
+    old_key, new_key = kz_phone_key(phone), None
+    if new_phone is not None:
+        new_key = kz_phone_key(new_phone) if isinstance(new_phone, str) else ""
+        if not 11 <= len(new_key) <= 15:
+            raise _validation("new_phone must be a phone number.")
+    old = kz_phone_variants(phone)
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.parent_name
+                FROM academy_users u JOIN academy_groups g ON g.id = u.assigned_group_id
+                WHERE g.group_type = %s AND u.parent_phone = ANY(%s)
+                ORDER BY u.id
+                FOR UPDATE OF u
+                """,
+                (sport, old),
+            )
+            students = cur.fetchall()
+            if not students or not old_key:
+                raise SubscriptionError("NOT_FOUND", "Client not found.", 404)
+            ids = [r["id"] for r in students]
+            if parent_name is not _UNSET:
+                cur.execute(
+                    "UPDATE academy_users SET parent_name = %s, updated_at = NOW() "
+                    "WHERE id = ANY(%s) AND parent_name IS DISTINCT FROM %s",
+                    (parent_name, ids, parent_name),
+                )
+                if cur.rowcount:
+                    old_name = next((r["parent_name"] for r in students if r["parent_name"]), None)
+                    _audit(cur, "customer", old_key, "parent_name", old_name, parent_name, actor)
+            phone_now = old_key
+            if new_key and new_key != old_key:
+                new = kz_phone_variants(new_key)
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM academy_users WHERE parent_phone = ANY(%s)) "
+                    "OR EXISTS (SELECT 1 FROM customers WHERE phone = ANY(%s)) AS taken",
+                    (new, new),
+                )
+                if cur.fetchone()["taken"]:
+                    raise SubscriptionError("PHONE_TAKEN", "This phone already belongs to another client.", 409)
+                cur.execute("UPDATE academy_users SET parent_phone = %s, updated_at = NOW() WHERE parent_phone = ANY(%s)",
+                            (new_key, old))
+                cur.execute("UPDATE academy_trials SET phone = %s, updated_at = NOW() WHERE phone = ANY(%s)",
+                            (new_key, old))
+                cur.execute("UPDATE academy_payments SET parent_phone = %s, updated_at = NOW() "
+                            "WHERE parent_phone = ANY(%s)", (new_key, old))
+                cur.execute("UPDATE customers SET phone = %s, updated_at = NOW() WHERE phone = ANY(%s)",
+                            (new_key, old))
+                _audit(cur, "customer", old_key, "phone", old_key, new_key, actor)
+                phone_now = new_key
+            cur.execute("SELECT parent_name FROM academy_users WHERE id = %s", (ids[0],))
+            return {"phone": phone_now, "parent_name": cur.fetchone()["parent_name"], "student_ids": ids}
+
+
+_STUDENT_AUDITED = ("child_name", "child_birth_year", "child_birth_date", "parent_name", "parent_phone")
+
+
+def student_snapshot(student_id: int) -> dict | None:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(f"SELECT {', '.join(_STUDENT_AUDITED)} FROM academy_users WHERE id = %s", (student_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def update_student_profile(student_id: int, **fields) -> None:
+    """parent_name / child_birth_date; a birth date also sets child_birth_year."""
+    data = {k: v for k, v in fields.items() if k in ("parent_name", "child_birth_date")}
+    if data.get("child_birth_date") is not None:
+        data["child_birth_year"] = data["child_birth_date"].year
+    if not data:
+        return
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE academy_users SET {', '.join(f'{k} = %s' for k in data)}, updated_at = NOW() WHERE id = %s",
+                [*data.values(), student_id],
+            )
+
+
+def log_student_changes(student_id: int, before: dict, actor) -> None:
+    """One academy_client_changes row per audited field that differs from `before`."""
+    after = student_snapshot(student_id) or {}
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            for field in _STUDENT_AUDITED:
+                if before.get(field) != after.get(field):
+                    _audit(cur, "student", student_id, field, before.get(field), after.get(field), actor)
+
+
 def student_exists(student_id: int) -> bool:
     with _conn() as conn:
         with conn.cursor() as cur:

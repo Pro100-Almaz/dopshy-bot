@@ -654,6 +654,9 @@ def get_user_by_id(user_id: int) -> dict | None:
                        u.subscribed,
                        u.experience,
                        u.school_shift,
+                       u.parent_name,
+                       u.child_birth_date,
+                       u.archived_at,
                        g.group_name AS assigned_group_name,
                        g.group_type AS assigned_group_type
                 FROM academy_users u

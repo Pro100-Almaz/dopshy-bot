@@ -280,3 +280,108 @@ def test_delete_nulls_trial_user_id(client):
                     "RETURNING id", (group_id, "77010000001", "CACT kid", student_id))[0]
     assert _delete(client, student_id).status_code == 204
     assert _sql("SELECT user_id FROM academy_trials WHERE id = %s", (trial_id,)) == (None,)
+
+
+# ---------------------------------------------------------------- B7 academy clients
+
+
+def _patch_client(client, phone, sport="football", **body):
+    return client.patch(f"/api/{sport}/clients/{phone}", json={"actor": _ACTOR, **body}, headers=_HDR)
+
+
+def test_phone_change_cascades_users_trials_payments_customers(client):
+    football, boxing = _group(), _group("boxing")
+    kid = _student(football, phone="+77010000021", name="CACT one")
+    boxer = _student(boxing, phone="77010000021", name="CACT boxer")
+    sub_id = _subscription(kid, confirmed=True)
+    trial = _sql("INSERT INTO academy_trials (group_id, phone, child_name) VALUES (%s, '+77010000021', 'CACT one') "
+                 "RETURNING id", (football,))[0]
+    _sql("INSERT INTO academy_payments (group_type, child_name, parent_phone) VALUES ('football', 'CACT one', "
+         "'87010000021')")
+    _sql("INSERT INTO customers (name, phone) VALUES ('Parent', '77010000021')")
+
+    r = _patch_client(client, "77010000021", new_phone="8 701 000 00 99")
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["data"]["phone"] == "77010000099"
+    for student in (kid, boxer):
+        assert _sql("SELECT parent_phone FROM academy_users WHERE id = %s", (student,)) == ("77010000099",)
+    assert _sql("SELECT phone FROM academy_trials WHERE id = %s", (trial,)) == ("77010000099",)
+    assert _sql("SELECT parent_phone FROM academy_payments WHERE child_name = 'CACT one'") == ("77010000099",)
+    assert _sql("SELECT phone FROM customers WHERE name = 'Parent'") == ("77010000099",)
+    assert _sql("SELECT user_id FROM academy_subscriptions WHERE id = %s", (sub_id,)) == (kid,)
+
+    assert _patch_client(client, "77010000555", new_phone="77010000556").status_code == 404
+
+
+def test_phone_change_detects_taken_in_other_format(client):
+    group_id = _group("boxing")  # the other parent lives in another sport
+    mine = _student(_group(), phone="77010000031", name="CACT mine")
+    _student(group_id, phone="+77011234567", name="CACT theirs")
+
+    r = _patch_client(client, "77010000031", new_phone="87011234567", parent_name="Новое имя")
+    assert r.status_code == 409 and r.get_json()["code"] == "PHONE_TAKEN"
+    assert _sql("SELECT parent_phone, parent_name FROM academy_users WHERE id = %s", (mine,)) == ("77010000031", None)
+    assert _sql("SELECT COUNT(*) FROM academy_client_changes WHERE actor_email = 'm@cact.kz'") == (0,)
+
+
+def test_phone_change_taken_in_customers_globally(client):
+    mine = _student(_group(), phone="77010000041", name="CACT mine")
+    _sql("INSERT INTO customers (name, phone) VALUES ('Field client', '77010000042')")
+    r = _patch_client(client, "77010000041", new_phone="+7 701 000 00 42")
+    assert r.status_code == 409 and r.get_json()["code"] == "PHONE_TAKEN"
+    assert _sql("SELECT parent_phone FROM academy_users WHERE id = %s", (mine,)) == ("77010000041",)
+    assert _patch_client(client, "77010000041", new_phone="123").status_code == 422
+
+
+def test_parent_name_change_applies_to_all_children_with_phone(client):
+    football = _group()
+    first = _student(football, phone="77010000051", name="CACT first")
+    second = _student(_group(), phone="+77010000051", name="CACT second")
+    boxer = _student(_group("boxing"), phone="77010000051", name="CACT boxer")
+
+    r = _patch_client(client, "87010000051", parent_name="  Айгерим Сериковна ")
+    assert r.status_code == 200, r.get_json()
+    for student in (first, second):
+        assert _sql("SELECT parent_name FROM academy_users WHERE id = %s", (student,)) == ("Айгерим Сериковна",)
+    assert _sql("SELECT parent_name FROM academy_users WHERE id = %s", (boxer,)) == (None,)
+    assert _patch_client(client, "77010000051").status_code == 422  # nothing to change
+
+
+def test_client_changes_audited_per_field(client):
+    _student(_group(), phone="77010000061", name="CACT audited")
+    r = _patch_client(client, "77010000061", parent_name="Мама", new_phone="77010000062")
+    assert r.status_code == 200, r.get_json()
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT entity, entity_id, field, old_value, new_value, actor_name FROM academy_client_changes "
+                        "WHERE actor_email = 'm@cact.kz' ORDER BY field")
+            rows = cur.fetchall()
+    assert rows == [
+        ("customer", "77010000061", "parent_name", None, "Мама", "manager"),
+        ("customer", "77010000061", "phone", "77010000061", "77010000062", "manager"),
+    ]
+
+
+def test_student_patch_birth_date_recomputes_birth_year(client):
+    student_id = _student(_group(), name="CACT born")
+    r = client.patch(f"/api/football/students/{student_id}",
+                     json={"child_birth_date": "2016-05-03", "parent_name": "Папа", "actor": _ACTOR}, headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    student = r.get_json()["data"]["student"]
+    assert (student["child_birth_date"], student["child_birth_year"], student["parent_name"]) == (
+        "2016-05-03", 2016, "Папа")
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT field, old_value, new_value FROM academy_client_changes "
+                        "WHERE entity = 'student' AND entity_id = %s ORDER BY field", (str(student_id),))
+            assert cur.fetchall() == [("child_birth_date", None, "2016-05-03"), ("child_birth_year", None, "2016"),
+                                      ("parent_name", None, "Папа")]
+
+    # The existing fields still work, alone and together with the new ones.
+    r = client.patch(f"/api/football/students/{student_id}", json={"name": "CACT renamed", "actor": _ACTOR},
+                     headers=_HDR)
+    assert r.status_code == 200 and r.get_json()["data"]["student"]["child_name"] == "CACT renamed"
+    assert client.patch(f"/api/football/students/{student_id}", json={"child_birth_date": "03.05.2016"},
+                        headers=_HDR).status_code == 422
+    assert client.patch(f"/api/football/students/{student_id}", json={"actor": _ACTOR},
+                        headers=_HDR).status_code == 400
