@@ -9,7 +9,7 @@ from flask import Blueprint, jsonify, request
 
 from blueprints.academy_user_payload import normalize_user_payload
 from blueprints.manager_api import _authenticate
-from integrations.repo import academy_repo
+from integrations.repo import academy_repo, academy_subscription_repo
 from integrations.sheets.trial_sheets import WEEKDAY_RU, refresh_all_groups, refresh_all_trials
 
 
@@ -27,6 +27,10 @@ def _invalid(message: str):
 
 def _not_found(message: str):
     return jsonify({"ok": False, "code": "NOT_FOUND", "message": message}), 404
+
+
+def _unprocessable(message: str):
+    return jsonify({"ok": False, "code": "VALIDATION", "message": message}), 422
 
 
 def _conflict(message: str):
@@ -142,6 +146,30 @@ def _normalize_group_schedules(body: dict) -> tuple[list[dict] | None, tuple | N
 
 
 _AUDIENCES = ("child", "adult")
+_TRAINER_KEYS = ("trainer_id", "assistant_trainer_id")
+
+
+def _trainer_ref(trainer_id, full_name) -> dict | None:
+    return {"id": trainer_id, "full_name": full_name} if trainer_id is not None else None
+
+
+def _trainer_fields(body: dict, group_type: str) -> tuple[dict, tuple | None]:
+    """Validate trainer_id / assistant_trainer_id: active and of this sport (or any sport)."""
+    fields = {}
+    for key in _TRAINER_KEYS:
+        if key not in body:
+            continue
+        value = body[key]
+        if value is None and key == "assistant_trainer_id":
+            fields[key] = None
+            continue
+        if not isinstance(value, int) or isinstance(value, bool):
+            return {}, _unprocessable(f"{key} must be an integer.")
+        trainer = academy_subscription_repo.get_trainer(value, group_type)
+        if not trainer or not trainer["is_active"]:
+            return {}, _unprocessable(f"{key}: trainer not found, inactive or of another sport.")
+        fields[key] = value
+    return fields, None
 
 
 def _group(row: dict) -> dict:
@@ -157,7 +185,9 @@ def _group(row: dict) -> dict:
         "birth_years": row.get("birth_years") or [],
         "location": row.get("location"),
         "level": row.get("level") or [],
-        "trainer": row.get("trainer"),
+        "trainer": _trainer_ref(row.get("trainer_id"), row.get("trainer_full_name")),
+        "assistant_trainer": _trainer_ref(row.get("assistant_trainer_id"), row.get("assistant_trainer_full_name")),
+        "trainer_name": row.get("trainer"),
         "field": row.get("field"),
         "training_day": training_day_label,
         "training_day_value": training_day,
@@ -243,6 +273,9 @@ def list_groups(sport: str):
     if error:
         return error
     rows = academy_repo.get_groups_by_type_for_frontend(group_type)
+    trainer_id = request.args.get("trainer_id", type=int)
+    if trainer_id is not None:
+        rows = [r for r in rows if trainer_id in (r.get("trainer_id"), r.get("assistant_trainer_id"))]
     return _ok({"groups": [_group(row) for row in rows]})
 
 
@@ -269,6 +302,9 @@ def create_group(sport: str):
         return _invalid("is_active must be a boolean.")
     if body.get("audience") not in (None, *_AUDIENCES):
         return _invalid("audience must be 'child' or 'adult'.")
+    trainer_fields, error = _trainer_fields(body, group_type)
+    if error:
+        return error
 
     group_id = academy_repo.create_or_update_group(
         group_name=body["group_name"],
@@ -284,6 +320,7 @@ def create_group(sport: str):
         audience=body.get("audience"),
     )
     schedule_rows = academy_repo.replace_group_schedules(group_id, schedules) or []
+    academy_subscription_repo.set_group_trainers(group_id, **trainer_fields)
     refresh_all_groups()
     return jsonify({"ok": True, "data": {
         "group_id": group_id,
@@ -305,8 +342,12 @@ def patch_group(sport: str, group_id: int):
         "audience",
     ) if key in body}
     schedules_present = "training_days" in body or "schedules" in body
-    if not group_fields and not schedules_present:
+    trainer_present = any(key in body for key in _TRAINER_KEYS)
+    if not group_fields and not schedules_present and not trainer_present:
         return _invalid("No fields to update.")
+    trainer_fields, error = _trainer_fields(body, group_type)
+    if error:
+        return error
 
     if group_fields:
         if "is_active" in body and not isinstance(body.get("is_active"), bool):
@@ -344,6 +385,7 @@ def patch_group(sport: str, group_id: int):
         if schedule_rows is None:
             return _not_found("Group not found.")
 
+    academy_subscription_repo.set_group_trainers(group_id, **trainer_fields)
     refresh_all_groups()
     return _ok({
         "group_id": group_id,

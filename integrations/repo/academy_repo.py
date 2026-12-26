@@ -475,10 +475,14 @@ def get_groups_by_type_for_frontend(group_type: str) -> list[dict]:
                 SELECT g.id, g.group_name, g.group_type, g.max_cap, g.curr_cap,
                        g.birth_years, g.location, g.level, g.age_min, g.age_max,
                        g.shift, g.trainer, g.is_active, g.audience,
+                       g.trainer_id, tr.full_name AS trainer_full_name,
+                       g.assistant_trainer_id, at.full_name AS assistant_trainer_full_name,
                        s.id AS schedule_id, s.training_day, s.time_start AS time_start, s.time_end AS time_end, s.field
                 FROM academy_groups g
                 LEFT JOIN academy_group_schedules s
                   ON s.group_id = g.id
+                LEFT JOIN academy_trainers tr ON tr.id = g.trainer_id
+                LEFT JOIN academy_trainers at ON at.id = g.assistant_trainer_id
                 WHERE g.group_type = %s
                 ORDER BY g.id, s.training_day, s.time_start
                 """,
