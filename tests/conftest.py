@@ -77,7 +77,7 @@ def clean_db(request):
         with conn.cursor() as cur:
             cur.execute(
                 "TRUNCATE customers, discounts, contracts, contract_bookings, bookings, booking_events, payments, booking_sessions, "
-                "apipay_invoices, contract_installments, consent_requests, whatsapp_last_inbound "
+                "apipay_invoices, contract_installments, consent_requests, whatsapp_last_inbound, academy_payment_ledger "
                 "RESTART IDENTITY CASCADE"
             )
     yield

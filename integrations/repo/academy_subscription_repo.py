@@ -382,22 +382,28 @@ def _with_events(cur, rows: list[dict]) -> list[dict]:
 
 
 def _check_overlap(
-    cur, user_id: int, start: date, end: date, exclude_id: int | None = None, field: str = "start_date"
+    cur, user_id: int, start: date, end: date, exclude_id: int | None = None, field: str = "start_date",
+    ignore_pending: bool = False,
 ) -> None:
     """409 if [start, end) overlaps another non-cancelled subscription of the student.
 
     Back-to-back is fine: a renewal may start on the previous end date.
     A single-day subscription (end == start) counts as [start, start + 1 day).
+    `ignore_pending` (extend/freeze): skip pending_payment rows with provisional dates; an admin
+    start-date override keeps its dates at confirmation, so it still blocks.
     """
     end = max(end, start + timedelta(days=1))
     cur.execute(
         """
         SELECT 1 FROM academy_subscriptions
         WHERE user_id = %s AND id IS DISTINCT FROM %s AND status <> 'cancelled'
+          AND NOT (%s AND status = 'pending_payment' AND NOT EXISTS (
+              SELECT 1 FROM academy_subscription_events e
+              WHERE e.subscription_id = academy_subscriptions.id AND e.kind = 'dates_edited' AND e.reason IS NOT NULL))
           AND start_date < %s AND GREATEST(end_date, start_date + 1) > %s
         LIMIT 1
         """,
-        (user_id, exclude_id, end, start),
+        (user_id, exclude_id, ignore_pending, end, start),
     )
     if cur.fetchone():
         raise SubscriptionError(
@@ -603,6 +609,18 @@ def confirm_payment(subscription_id: int, actor, payment_method: str | None = No
         )
         _insert_event(cur, row["id"], "payment_confirmed", actor, old_end=row["end_date"], new_end=end,
                       amount=row["final_price"], payment_method=method)
+        # Immutable cash ledger: a snapshot that survives deleting the student (spec §5.2).
+        cur.execute(
+            """
+            INSERT INTO academy_payment_ledger (sport, subscription_id, student_id, student_name, parent_phone,
+                group_name, type_name, amount, payment_method, confirmed_by_email, confirmed_by_name)
+            SELECT %s, %s, u.id, u.child_name, u.parent_phone,
+                   (SELECT group_name FROM academy_groups WHERE id = %s), %s, %s, %s, %s, %s
+            FROM academy_users u WHERE u.id = %s
+            """,
+            (row["sport"], row["id"], row["group_id"], row["type_name"], row["final_price"], method, email,
+             _actor(actor)[1], row["user_id"]),
+        )
 
     # A cancelled subscription was never paid, so only active/frozen ones read as "already confirmed".
     return _transition(
@@ -628,9 +646,33 @@ def _shift_end(cur, row, days: int, field: str) -> date:
         raise _validation(f"days: the end date would pass year {YEAR_MAX}.")
     # Same student lock as create_subscription, so every overlap check of a student is serialized.
     cur.execute("SELECT 1 FROM academy_users WHERE id = %s FOR UPDATE", (row["user_id"],))
-    _check_overlap(cur, row["user_id"], row["start_date"], new_end, exclude_id=row["id"], field=field)
+    _check_overlap(cur, row["user_id"], row["start_date"], new_end, exclude_id=row["id"], field=field,
+                   ignore_pending=True)
     cur.execute("UPDATE academy_subscriptions SET end_date = %s WHERE id = %s", (new_end, row["id"]))
+    _refresh_pending(cur, row["user_id"], row["sport"])
     return new_end
+
+
+def _refresh_pending(cur, user_id: int, sport: str) -> None:
+    """Re-project the provisional dates of the student's pending renewal (as if paid today).
+
+    Admin start-date overrides keep their dates. confirm_payment recomputes them anyway.
+    """
+    cur.execute(
+        """
+        SELECT id, duration_months FROM academy_subscriptions s
+        WHERE user_id = %s AND sport = %s AND status = 'pending_payment'
+          AND NOT EXISTS (SELECT 1 FROM academy_subscription_events e
+                          WHERE e.subscription_id = s.id AND e.kind = 'dates_edited' AND e.reason IS NOT NULL)
+        """,
+        (user_id, sport),
+    )
+    for pending in cur.fetchall():
+        start, _ = _projected_start(cur, user_id, sport, today(), exclude_id=pending["id"])
+        cur.execute(
+            "UPDATE academy_subscriptions SET start_date = %s, end_date = %s WHERE id = %s",
+            (start, add_months(start, pending["duration_months"]), pending["id"]),
+        )
 
 
 def extend(subscription_id: int, days, reason, actor) -> dict:
@@ -785,27 +827,21 @@ def current_subscriptions(user_ids: list[int]) -> dict[int, dict]:
 
 
 def payments_log(sport: str, day: date) -> dict:
-    """Payments confirmed on `day` (Almaty) for the admin's end-of-day cash check, newest first."""
+    """Payments confirmed on `day` (Almaty) for the admin's end-of-day cash check, newest first.
+
+    Reads the immutable ledger; `status` is the subscription's current one, or 'deleted'.
+    """
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT s.id AS subscription_id, s.user_id AS student_id, u.child_name AS student_name,
-                       u.parent_phone, g.group_name, s.type_name, s.status,
-                       COALESCE(e.amount, s.final_price) AS amount,
-                       COALESCE(e.payment_method, s.payment_method) AS payment_method,
-                       e.actor_name AS confirmed_by_name, s.payment_confirmed_by_email AS confirmed_by_email,
-                       s.payment_confirmed_at AS confirmed_at
-                FROM academy_subscriptions s
-                JOIN academy_users u ON u.id = s.user_id
-                LEFT JOIN academy_groups g ON g.id = s.group_id
-                LEFT JOIN LATERAL (
-                    SELECT amount, payment_method, actor_name FROM academy_subscription_events
-                    WHERE subscription_id = s.id AND kind = 'payment_confirmed'
-                    ORDER BY id DESC LIMIT 1
-                ) e ON TRUE
-                WHERE s.sport = %s AND (s.payment_confirmed_at AT TIME ZONE %s)::date = %s
-                ORDER BY s.payment_confirmed_at DESC, s.id DESC
+                SELECT l.subscription_id, l.student_id, l.student_name, l.parent_phone, l.group_name,
+                       l.type_name, COALESCE(s.status, 'deleted') AS status, l.amount, l.payment_method,
+                       l.confirmed_by_name, l.confirmed_by_email, l.confirmed_at
+                FROM academy_payment_ledger l
+                LEFT JOIN academy_subscriptions s ON s.id = l.subscription_id
+                WHERE l.sport = %s AND (l.confirmed_at AT TIME ZONE %s)::date = %s
+                ORDER BY l.confirmed_at DESC, l.id DESC
                 """,
                 (sport, config.BOOKING_TIMEZONE, day),
             )
@@ -992,6 +1028,8 @@ def set_archived(student_id: int, archived: bool, actor) -> dict | None:
 
 def delete_student(student_id: int, actor_is_admin: bool) -> None:
     """Delete a student with subscriptions, events and comments (FK cascade) and their files.
+
+    The payment ledger has no FK, so the day's cash log keeps the student's payments.
 
     A non-admin is refused (409 STUDENT_HAS_PAYMENTS) when the student has a subscription
     whose payment was confirmed, or a confirmed academy_payments row matching phone,

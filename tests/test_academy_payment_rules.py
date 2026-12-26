@@ -5,6 +5,7 @@ admin reads a per-day payments log. Reuses the EDGT fixtures of test_academy_sub
 """
 
 from datetime import date
+from pathlib import Path
 
 from integrations.repo import academy_subscription_repo as repo
 from tests.test_academy_subscriptions_edge import (  # noqa: F401  (fixtures)
@@ -156,6 +157,7 @@ def test_payments_log_rows_and_totals_by_method(client, today):
               "77010000713": "2027-01-14 00:10+05", "77010000714": "2027-01-13 23:50+05"}  # last one: day before
     for phone, stamp in stamps.items():
         _sql("UPDATE academy_subscriptions SET payment_confirmed_at = %s WHERE id = %s", (stamp, ids[phone]))
+        _sql("UPDATE academy_payment_ledger SET confirmed_at = %s WHERE subscription_id = %s", (stamp, ids[phone]))
     # Paid, then cancelled later by an admin: the money was received, so it stays in the log and totals.
     client.post(f"/api/football/subscriptions/{ids['77010000712']}/cancel", json={"reason": "moved away"},
                 headers=_HDR)
@@ -219,3 +221,127 @@ def test_students_list_shows_pending_renewal_next_to_running_subscription(client
     today(date(2027, 1, 21))
     student = listed()
     assert student["current_subscription"]["id"] == renewal["id"] and student["pending_renewal"] is None
+
+
+# ---------------------------------------------------------------- pending renewals vs extend/freeze (spec §5.3)
+
+
+def _term(client, sub_id: int, action: str, **body):
+    return client.post(f"/api/football/subscriptions/{sub_id}/{action}", json={"reason": "x", **body}, headers=_HDR)
+
+
+def _current_with_pending(client, today) -> tuple[dict, int, int, int]:
+    """Paid 2026-12-31..2027-01-31, renewal created (pending) on 2027-01-15."""
+    group_id = _group()
+    student_id = _student(group_id)
+    today(date(2026, 12, 31))
+    current = _pay(client, student_id, group_id)
+    assert _dates(current) == ("2026-12-31", "2027-01-31")
+    today(date(2027, 1, 15))
+    r = _create(client, student_id, group_id)
+    assert r.status_code == 201, r.get_json()
+    pending = r.get_json()["data"]["subscription"]
+    assert _dates(pending) == ("2027-01-31", "2027-02-28")
+    return current, pending["id"], student_id, group_id
+
+
+def test_extend_with_pending_renewal_then_renewal_starts_at_new_end(client, today):
+    current, pending_id, _, _ = _current_with_pending(client, today)
+    r = _term(client, current["id"], "extend", days=3)
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["data"]["subscription"]["end_date"] == "2027-02-03"
+    # The provisional dates of the pending renewal follow the new end in the same transaction.
+    assert _dates(repo.get_subscription(pending_id)) == (date(2027, 2, 3), date(2027, 3, 3))
+    today(date(2027, 1, 20))
+    assert _dates(_confirm(client, pending_id).get_json()["data"]["subscription"]) == ("2027-02-03", "2027-03-03")
+
+
+def test_freeze_with_pending_renewal(client, today):
+    current, pending_id, _, _ = _current_with_pending(client, today)
+    r = _term(client, current["id"], "freeze", from_date="2027-01-16", to_date="2027-01-18")
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["data"]["subscription"]["end_date"] == "2027-02-03"
+    assert _dates(repo.get_subscription(pending_id)) == (date(2027, 2, 3), date(2027, 3, 3))
+
+
+def test_extend_and_freeze_still_409_against_paid_next_subscription(client, today):
+    current, pending_id, _, _ = _current_with_pending(client, today)
+    assert _confirm(client, pending_id).status_code == 200  # paid early: 2027-01-31..2027-02-28, active
+    r = _term(client, current["id"], "extend", days=3)
+    assert (r.status_code, r.get_json()["code"], r.get_json()["field"]) == (409, "SUBSCRIPTION_OVERLAP", "days")
+    r = _term(client, current["id"], "freeze", from_date="2027-01-16", to_date="2027-01-18")
+    assert (r.status_code, r.get_json()["code"], r.get_json()["field"]) == (409, "SUBSCRIPTION_OVERLAP", "to_date")
+
+
+def test_created_d1_paid_d2_counts_from_d2(client, today):
+    group_id = _group()
+    r = _create(client, _student(group_id), group_id)  # D1 = 2027-01-10
+    today(date(2027, 1, 12))  # D2
+    sub = _confirm(client, r.get_json()["data"]["subscription"]["id"]).get_json()["data"]["subscription"]
+    assert _dates(sub) == ("2027-01-12", "2027-02-12")
+
+
+def test_renewal_created_in_grace_paid_after_grace_starts_on_payment_date(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    today(date(2026, 12, 10))
+    _pay(client, student_id, group_id)  # ..2027-01-10 (Sun); grace ends Fri 2027-01-15
+    today(date(2027, 1, 13))  # inside the grace: provisional renewal from the old end
+    sub = _create(client, student_id, group_id).get_json()["data"]["subscription"]
+    assert _dates(sub) == ("2027-01-10", "2027-02-10")
+    today(date(2027, 1, 19))  # grace expired: not a renewal any more
+    assert _dates(_confirm(client, sub["id"]).get_json()["data"]["subscription"]) == ("2027-01-19", "2027-02-19")
+
+
+# ---------------------------------------------------------------- immutable payment ledger (spec §5.2, §5.4)
+
+
+def _log(client, day: str = "2027-01-14") -> dict:
+    return client.get(f"/api/football/payments-log?date={day}", headers=_HDR).get_json()["data"]
+
+
+def _stamp_ledger(day: str = "2027-01-14 10:00+05"):
+    _sql("UPDATE academy_payment_ledger SET confirmed_at = %s", (day,))
+
+
+def test_payments_log_survives_student_deletion(client, today):
+    group_id = _group()
+    keep = _pay(client, _student(group_id, phone="77010000721", name="EDGT keep"), group_id)
+    gone_id = _student(group_id, phone="77010000722", name="EDGT gone")
+    gone = _pay(client, gone_id, group_id, payment_method="kaspi_terminal")
+    _stamp_ledger()
+    before = _log(client)
+    assert before["totals"]["total"] == 56000
+
+    r = client.delete(f"/api/football/students/{gone_id}", json={"actor_is_admin": True}, headers=_HDR)
+    assert r.status_code == 204
+    after = _log(client)
+    assert after["totals"] == before["totals"]
+    rows = {p["subscription_id"]: p for p in after["payments"]}
+    assert rows[gone["id"]]["status"] == "deleted" and rows[keep["id"]]["status"] == "active"
+    assert {k: v for k, v in rows[gone["id"]].items() if k != "status"} == {
+        k: v for k, v in next(p for p in before["payments"] if p["subscription_id"] == gone["id"]).items()
+        if k != "status"}
+    assert (rows[gone["id"]]["student_name"], rows[gone["id"]]["amount"], rows[gone["id"]]["payment_method"],
+            rows[gone["id"]]["confirmed_by_name"]) == ("EDGT gone", 28000, "kaspi_terminal", "manager")
+
+
+def test_payments_log_cancelled_keeps_status_cancelled(client, today):
+    group_id = _group()
+    sub = _pay(client, _student(group_id), group_id)
+    client.post(f"/api/football/subscriptions/{sub['id']}/cancel", json={"reason": "moved"}, headers=_HDR)
+    _stamp_ledger()
+    [row] = _log(client)["payments"]
+    assert (row["status"], row["amount"]) == ("cancelled", 28000)
+
+
+def test_ledger_backfill_is_idempotent(client, today):
+    group_id = _group()
+    sub = _pay(client, _student(group_id), group_id)
+    _sql("DELETE FROM academy_payment_ledger")  # as before migration 073
+    sql = (Path(__file__).resolve().parent.parent / "migrations" / "073_academy_payment_ledger.sql").read_text()
+    for _ in range(2):
+        _sql(sql)
+    assert _sql("SELECT count(*) FROM academy_payment_ledger WHERE subscription_id = %s", (sub["id"],)) == (1,)
+    row = _sql("SELECT amount, payment_method, confirmed_by_name, student_name FROM academy_payment_ledger")
+    assert row == (28000, "cash", "manager", "EDGT kid")
