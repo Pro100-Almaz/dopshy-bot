@@ -90,19 +90,21 @@ def test_yes_on_a_chosen_class_goes_through_the_router(academy):
     assert academy["sent"] == ["FLOW"]
 
 
-@pytest.mark.parametrize("intent, expected", [
-    ("greeting", "Сәлеметсіз бе! Қалай көмектесе аламын?"),
-    ("thanks", "Жаттығулар немесе сынақ сабағы"),
-    ("bot_identity", "бот-ассистент академии"),
+@pytest.mark.parametrize("intent, text, expected", [
+    ("greeting", "сәлем", "Сәлеметсіз бе! Қалай көмектесе аламын?"),
+    ("thanks", "рахмет", "Жақсы. Жаттығулар немесе сынақ сабағы бойынша сұрақ болса, жазыңыз."),
+    ("bot_identity", "сен кімсің", "бот-ассистент академии"),
 ])
-def test_small_talk_with_no_signup_gets_a_fixed_reply(academy, monkeypatch, intent, expected):
+def test_small_talk_with_no_signup_gets_a_fixed_reply(academy, monkeypatch, intent, text, expected):
     academy["intent"] = (intent, "kk")
     monkeypatch.setattr(message_handler, "get_ai_response",
                         lambda **k: pytest.fail("LLM must not be called for small talk"))
 
-    message_handler.handle_incoming_message(_text("сәлем"))
+    message_handler.handle_incoming_message(_text(text))
 
     assert expected in academy["sent"][0]
+    if intent == "thanks":
+        assert academy["sent"][0] == expected  # monolingual
     assert academy["handled"] == []
 
 

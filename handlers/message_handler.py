@@ -5,12 +5,14 @@ Core message processing pipeline:
 import logging
 import re
 import threading
+from datetime import timedelta
 
 import requests
 
 from chat.system_prompts.academy_rules import ACADEMY_ADMIN_PHONES
 
-from chat.conversation import append_message, get_history, clear_history
+from chat.conversation import append_message, get_history, clear_history, last_activity
+from chat.greetings import is_bare_greeting, strip_leading_greeting
 from chat.system_prompts.sp_1 import INTENT_PROMPT
 from chat.llm import get_ai_response, route_incoming_message, route_trial_message, transcribe_audio
 from handlers.extractor import extract_booking_details
@@ -41,7 +43,7 @@ from handlers.edit_trial import (
 from integrations import booking_service, payment_validation, booking, trial
 from handlers import booking_buttons
 from integrations import platform_prefill
-from utils import display_end_time, parse_relative_weekdays, today_almaty
+from utils import display_end_time, now_almaty, parse_relative_weekdays, parse_weekdays, today_almaty
 from integrations.repo import academy_repo, booking_repo
 from integrations.repo import postgres as _pg
 from handlers.llm_booking_flow import LlmBookingFlowHandler
@@ -476,6 +478,96 @@ def _abandon_stale_trial_draft(chat_id: str, sender_id: str, bot_name: str) -> b
 _SHORT_REPLY_INTENTS = {"greeting", "thanks", "bot_identity", "confirm_yes", "confirm_no"}
 _FLOW_INTENTS = {None, "trial_new", "trial_continue", "trial_edit", *_SHORT_REPLY_INTENTS}
 
+# Greet once per conversation; again only after this much silence.
+GREET_AGAIN_AFTER_HOURS = 24
+_GREETING = {"ru": "Здравствуйте! Чем могу помочь?", "kk": "Сәлеметсіз бе! Қалай көмектесе аламын?"}
+_LISTENING = {"ru": "Слушаю вас 🙂", "kk": "Тыңдап тұрмын 🙂"}
+_THANKS_REPLY = {
+    "ru": "Хорошо. Если появятся вопросы по тренировкам или пробному занятию, напишите.",
+    "kk": "Жақсы. Жаттығулар немесе сынақ сабағы бойынша сұрақ болса, жазыңыз.",
+}
+_NO_GREETING_HINT = (
+    "\n\nВАЖНО: с клиентом уже здоровались — НЕ здоровайся и не начинай ответ с приветствия, "
+    "сразу отвечай по сути."
+)
+_SILENT_REPEAT_INTENTS = {"greeting", "thanks", "bot_identity"}
+_KK_LETTERS = set("әіңғүұқөһ")
+
+
+def _kazakh_letters_lang(text: str, lang: str) -> str:
+    """'kk' when a router-'ru' message has a word with Kazakh-only letters.
+
+    Capitalised words after the first are skipped: names like «Мұрат» in a
+    Russian sentence must not flip it.
+    """
+    if lang != "ru":
+        return lang
+    for i, word in enumerate(re.findall(r"[^\W\d_]+", text or "")):
+        if i and word[0].isupper():
+            continue
+        if _KK_LETTERS & set(word.lower()):
+            return "kk"
+    return lang
+
+
+def _norm(text: str | None) -> str:
+    return " ".join((text or "").split())
+
+
+def _send_academy_reply(channel, chat_id: str, sender_id: str, bot_name: str, user_text: str,
+                        reply: str, history: list, *, may_greet: bool, lang: str | None,
+                        intent: str | None, in_signup: bool) -> None:
+    """The one place an academy reply is recorded and sent.
+
+    Within GREET_AGAIN_AFTER_HOURS of the last activity a leading greeting is
+    stripped, and a reply identical to the last bot message is a loop: small
+    talk gets no reply, anything else outside a signup goes to the admin (the
+    signup flow keeps its own stall logic).
+    """
+    lang = lang if lang in _LISTENING else "kk"
+    if not may_greet:
+        reply = strip_leading_greeting(reply) or _LISTENING[lang]
+        last_bot = next((m.get("content") for m in reversed(history or []) if m.get("role") == "assistant"), "")
+        if _norm(reply) == _norm(last_bot) and not in_signup:
+            if intent in _SILENT_REPEAT_INTENTS:
+                append_message(chat_id, "user", user_text)
+                return
+            logger.info("[LOOP] Same reply twice for %s — handing over", sender_id)
+            reply = _hand_over_to_admin(sender_id, bot_name)
+    append_message(chat_id, "user", user_text)
+    append_message(chat_id, "assistant", reply)
+    if send_text_message(channel, sender_id, reply) is not None:
+        logger.info("Replied to %s via bot %s", sender_id, bot_name)
+
+
+def _bot_content_context(bot_name: str) -> str:
+    """The panel's «Контент бота» for this academy, only the filled fields.
+
+    adminPhone/whatsappNumber are left out: the admin phone comes from
+    academy_rules, and a wrong one must never reach a client.
+    """
+    try:
+        content = academy_repo.get_bot_content("boxing" if bot_name == "dopsy_boxing" else "football") or {}
+    except Exception:
+        logger.exception("[BOT-CONTENT] Could not read academy_bot_content for %s", bot_name)
+        return ""
+    lines = []
+    prices = content.get("prices") or {}
+    for key, label in (("trial", "Пробное занятие"), ("full", "Абонемент"), ("discounted", "Абонемент со скидкой")):
+        if str(prices.get(key) or "").strip():
+            lines.append(f"{label}: {str(prices[key]).strip()}")
+    for key, label in (("paymentDay", "День оплаты"), ("kaspiLink", "Ссылка Kaspi для оплаты")):
+        if str(content.get(key) or "").strip():
+            lines.append(f"{label}: {str(content[key]).strip()}")
+    for item in content.get("faq") or []:
+        ru, kz = str(item.get("ru") or "").strip(), str(item.get("kz") or "").strip()
+        if ru or kz:
+            answer = f"{ru} / {kz}" if ru and kz else (ru or kz)
+            lines.append(f"{item.get('topic') or item.get('id') or ''}: {answer}")
+    if not lines:
+        return ""
+    return "--- Данные из панели академии (важнее документов) ---\n" + "\n".join(lines) + "\n---"
+
 
 def _dispatch_in_trial_signup(
     intent: str | None,
@@ -714,6 +806,18 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
         trial_draft = None
         draft_lang = "kk"
         pending = None
+        trial_intent = trial_lang = None
+        # Academy only: greet on first contact and after a day of silence. Read
+        # before a stale draft is abandoned (that wipes the chat, not the clock).
+        last = last_activity(chat_id) if is_academy else None
+        may_greet = last is None or now_almaty() - last >= timedelta(hours=GREET_AGAIN_AFTER_HOURS)
+
+        def academy_reply(reply: str, lang: str | None = None, in_signup: bool | None = None) -> None:
+            _send_academy_reply(
+                channel, chat_id, sender_id, bot_config["name"], user_text, reply, history,
+                may_greet=may_greet, lang=lang or trial_lang or draft_lang, intent=trial_intent,
+                in_signup=bool(trial_draft) if in_signup is None else in_signup,
+            )
 
         # 1. Booking handler (Bot 1 — Dopshy field rental)
         #
@@ -902,9 +1006,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     logger.info(
                         "[TRIAL] Session handler replied: %.120s", trial_reply,
                     )
-                    append_message(chat_id, "user", user_text)
-                    append_message(chat_id, "assistant", trial_reply)
-                    send_text_message(channel, sender_id, trial_reply)
+                    academy_reply(trial_reply, builder.detect_lang(user_text), in_signup=True)
                     return
 
             # A signup in progress is a draft row — like the arena, the LLM
@@ -918,18 +1020,22 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             # payment page, so the admin looks at it.
             if _URL_RE.search(user_text or ""):
                 logger.info("[TRIAL] Link from %s — handing over to the admin", sender_id)
-                handle_reply = _hand_over_to_admin(sender_id, bot_name)
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(_hand_over_to_admin(sender_id, bot_name))
                 return
 
             pending = LlmTrialFlowHandler().pending_prompt(bot_name, trial_draft, draft_lang)
-            trial_intent, trial_lang = route_trial_message(
-                history, user_text, pending=pending,
-                # Router failure mid-signup keeps the message in the flow.
-                fallback=None if trial_draft else "other",
-            )
+            bare_greeting_lang = is_bare_greeting(user_text)
+            if bare_greeting_lang:
+                # A plain hello needs no router call (and the router misses
+                # transliterated Kazakh like «Салепетсизбе»).
+                trial_intent, trial_lang = "greeting", bare_greeting_lang
+            else:
+                trial_intent, trial_lang = route_trial_message(
+                    history, user_text, pending=pending,
+                    # Router failure mid-signup keeps the message in the flow.
+                    fallback=None if trial_draft else "other",
+                )
+                trial_lang = _kazakh_letters_lang(user_text, trial_lang)
             logger.info("[TRIAL] Intent detection replied, Intent is %s, lang=%s",
                         trial_intent, trial_lang)
 
@@ -937,10 +1043,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             # the flow gives it, adding the question it is waiting on.
             if not trial_draft and trial_intent in ("greeting", "thanks", "bot_identity"):
                 if trial_intent == "greeting":
-                    handle_reply = (
-                        "Здравствуйте! Чем могу помочь?" if trial_lang == "ru"
-                        else "Сәлеметсіз бе! Қалай көмектесе аламын?"
-                    )
+                    handle_reply = (_GREETING if may_greet else _LISTENING).get(trial_lang, _GREETING["kk"])
                 elif trial_intent == "bot_identity":
                     handle_reply = (
                         "Я бот-ассистент академии. Могу ответить на вопросы о тренировках "
@@ -949,13 +1052,8 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                         "жауап беріп, сынақ сабағына жазуға көмектесемін."
                     )
                 else:
-                    handle_reply = (
-                        "Хорошо. Если появятся вопросы по тренировкам или пробному занятию, напишите.\n\n"
-                        "Жақсы. Жаттығулар немесе сынақ сабағы бойынша сұрақ болса, жазыңыз."
-                    )
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                    handle_reply = _THANKS_REPLY.get(trial_lang, _THANKS_REPLY["kk"])
+                academy_reply(handle_reply)
                 return
 
             # Mid-signup the LLM sees only the classes this client fits, so a
@@ -977,6 +1075,9 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             if closed_ctx:
                 availability_ctx = f"{closed_ctx}\n\n{availability_ctx}"
             context = f"{availability_ctx}\n\n{context}" if context else availability_ctx
+            bot_content_ctx = _bot_content_context(bot_name)
+            if bot_content_ctx:
+                context = f"{context}\n\n{bot_content_ctx}"
             if trial_draft:
                 # Who the signup is for and how far it got, from the saved
                 # draft — the chat history alone may be stale or cut short.
@@ -1009,9 +1110,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     trial_service.cancel_trial(bot_name, chat_id, trial_draft["id"], "client_declined")
                 replies = _DECLINE_REPLIES[trial_intent]
                 handle_reply = replies.get(trial_lang, replies["kk"])
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
 
             if trial_draft:
@@ -1023,9 +1122,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     bot_name, user_text, history, trial_lang,
                 )
                 if handle_reply is not None:
-                    append_message(chat_id, "user", user_text)
-                    append_message(chat_id, "assistant", handle_reply)
-                    send_text_message(channel, sender_id, handle_reply)
+                    academy_reply(handle_reply)
                     return
                 # The question may have answered a step — show the one still open.
                 trial_draft = _active_trial_draft(sender_id, bot_name)
@@ -1038,9 +1135,7 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                 handle_reply = _with_pending(
                     _academy_info_reply(trial_intent, bot_config["name"], trial_lang), pending,
                 )
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
 
             if trial_intent == "question_schedule":
@@ -1050,52 +1145,40 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                 # — otherwise this falls through to RAG/LLM exactly as before.
                 # Mid-signup, once the client's classes are known, the LLM
                 # answers from those instead (fitting_ctx).
-                weekdays = trial.parse_weekdays(user_text) or parse_relative_weekdays(user_text)
+                weekdays = parse_weekdays(user_text) or parse_relative_weekdays(user_text)
                 if weekdays and not fitting_ctx:
                     classes = trial.list_classes_by_weekday(bot_config["name"], weekdays)
                     handle_reply = _with_pending(trial.format_weekday_schedule(classes, trial_lang), pending)
-                    append_message(chat_id, "user", user_text)
-                    append_message(chat_id, "assistant", handle_reply)
-                    send_text_message(channel, sender_id, handle_reply)
+                    academy_reply(handle_reply)
                     return
 
             if trial_intent in ("trial_new", "trial_continue"):
                 handle_reply = LlmTrialFlowHandler().handle(
                     chat_id, sender_id, bot_config["name"], user_text, history, trial_lang
                 )
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
 
             if trial_intent == "trial_cancel":
                 handle_reply = handle_cancel_trial_request(chat_id, sender_id, bot_config["name"], trial_lang)
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
 
             if trial_intent == "trial_status":
                 handle_reply = handle_trial_status_request(sender_id, bot_config["name"], trial_lang)
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
 
             if trial_intent == "trial_edit":
                 handle_reply = handle_edit_trial_request(
                     chat_id, sender_id, {}, bot_config["name"], user_text, history, trial_lang
                 )
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
 
             if trial_intent == "human_help":
                 handle_reply = _hand_over_to_admin(sender_id, bot_name)
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
 
             # Voucher questions: the LLM answers from the full voucher guide only,
@@ -1111,10 +1194,11 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                 handle_reply = _academy_unclear_reply(history, trial_lang, pending)
                 if _promises_admin(handle_reply):
                     _pause_for_admin(sender_id, bot_name)
-                append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", handle_reply)
-                send_text_message(channel, sender_id, handle_reply)
+                academy_reply(handle_reply)
                 return
+
+        if is_academy and not may_greet:
+            context = f"{context}{_NO_GREETING_HINT}"
 
         # 4. Generate response
         reply, tool_call = get_ai_response(
@@ -1184,6 +1268,10 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
         # phone fallback above): the bot steps back until the admin is done.
         if is_academy and _promises_admin(reply):
             _pause_for_admin(sender_id, bot_config["name"])
+
+        if is_academy:
+            academy_reply(reply)
+            return
 
         # 6. Save to history
         append_message(chat_id, "user", user_text)

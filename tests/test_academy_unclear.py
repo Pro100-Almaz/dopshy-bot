@@ -97,7 +97,8 @@ def test_first_unclear_message_gets_one_clarifying_question(academy, monkeypatch
     monkeypatch.setattr(message_handler, "get_ai_response",
                         lambda **k: pytest.fail("LLM must not be called for unclear"))
 
-    message_handler.handle_incoming_message(_text("ммм қалай анау"))
+    # Kazakh letters make a message kk whatever the router says.
+    message_handler.handle_incoming_message(_text("ммм қалай анау" if lang == "kk" else "ммм как это"))
 
     assert academy["sent"] == [message_handler._ACADEMY_CLARIFY_REPLY[lang]]
 
@@ -183,7 +184,7 @@ def test_invoice_request_goes_to_admin(academy, monkeypatch, lang, needle):
     monkeypatch.setattr(message_handler, "get_ai_response",
                         lambda **k: pytest.fail("LLM must not be called for an invoice request"))
 
-    message_handler.handle_incoming_message(_text("Маған шот жіберіңіз"))
+    message_handler.handle_incoming_message(_text("Маған шот жіберіңіз" if lang == "kk" else "Скиньте счёт"))
 
     [reply] = academy["sent"]
     assert needle in reply
