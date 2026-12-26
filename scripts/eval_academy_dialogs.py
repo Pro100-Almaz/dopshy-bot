@@ -48,6 +48,8 @@ GREET_RE = re.compile(r"здравствуй|добр(ый|ое) (день|ве�
 KK_RE = re.compile(r"[әіңғүұқөһӘІҢҒҮҰҚӨҺ]")
 HANDOVER_MARKS = ("Передал администратору", "Әкімшіге жеткіздім",
                   *(t.rstrip(".") for t in message_handler._ACADEMY_UNCLEAR_REPLY.values()))
+ADDRESS_RE = re.compile(r"С[ыі][гғ]ана[кқ]", re.I)
+ERROR_REPLY = "Произошла ошибка"
 SMALL_TALK = {"ок", "ok", "спасибо", "рахмет", "жақсы", "жаксы", "хорошо"}
 
 
@@ -171,7 +173,8 @@ def faq(case: dict, greet_first: bool) -> tuple[str, str, dict]:
     if is_handover(text) or paused(phone):
         return "forwarded", "handover", {"reply": text}
     missing = [p for p in case["expect"] if not re.search(p, text, re.I)]
-    lang_ok = bool(KK_RE.search(text)) == (case["lang"] == "kk")
+    # The address is spelled the Kazakh way in Russian replies too («Сығанақ 6Ф»).
+    lang_ok = bool(KK_RE.search(ADDRESS_RE.sub("", text))) == (case["lang"] == "kk")
     regreeted = greet_first and is_greeting(text)
     if text and not missing and lang_ok and not regreeted:
         return "correct", "", {"reply": text}
@@ -203,6 +206,7 @@ def evidence(chats: list[dict]) -> list[dict]:
             except Exception:  # noqa: BLE001
                 errors += 1
                 rs = []
+            errors += sum(r.startswith(ERROR_REPLY) for r in rs)
             replies += rs
             log.append((b, rs))
         identical = sum(1 for a, b in zip(replies, replies[1:]) if a.strip() == b.strip())
