@@ -1,13 +1,13 @@
 # ruff: noqa: F811  (pytest fixtures imported from the edge module)
 """Independent tester, round 5: re-check of the b09ec3d fixes plus overflow / out-of-range inputs.
-Strict xfail = open product defect (remove the marker once fixed).
 
 Reuses the EDGT fixtures/helpers of test_academy_subscriptions_edge (rows tagged EDGT, wiped in teardown).
 """
 
-import pytest
+import threading
 
 from integrations.repo import academy_subscription_repo as repo
+from integrations.repo.postgres import _conn
 from tests.test_academy_subscriptions_edge import (  # noqa: F401  (fixtures)
     _HDR,
     _active,
@@ -77,7 +77,6 @@ def test_daily_recompute_expires_managed_but_not_legacy(client, today):
 # ---------------------------------------------------------------- out-of-range inputs must be 422, not 500
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: add_months raises ValueError (year 10000) -> 500")
 def test_start_date_near_year_9999_is_422_not_500(client, today):
     group_id = _group()
     r = client.post("/api/football/subscriptions/quote",
@@ -87,24 +86,79 @@ def test_start_date_near_year_9999_is_422_not_500(client, today):
     assert r.status_code == 422, r.status_code
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: _shift_end date + timedelta OverflowError -> 500")
-def test_extend_past_year_9999_is_422_not_500(client, today):
+def test_extend_past_year_2100_is_422_not_500(client, today):
     group_id = _group()
-    sub = _active(client, _student(group_id), group_id, start_date="9999-11-01", end_date="9999-12-31")
+    sub = _active(client, _student(group_id), group_id, start_date="2100-11-01", end_date="2100-12-31")
     r = client.post(f"/api/football/subscriptions/{sub['id']}/extend", json={"days": 2, "reason": "x"}, headers=_HDR)
-    assert r.status_code == 422, r.status_code
+    assert r.status_code == 422 and r.get_json()["field"] == "days", r.get_json()
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: no upper bound, int4 NumericValueOutOfRange -> 500")
 def test_admin_custom_discount_beyond_int4_is_422_not_500(client, today):
     group_id = _group()
     r = _create(client, _student(group_id), group_id, custom_discount_amount=2**31, custom_discount_reason="x",
                 actor_is_admin=True)
-    assert r.status_code == 422, r.status_code
+    assert r.status_code == 422 and r.get_json()["field"] == "custom_discount_amount", r.get_json()
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: catalog ints unbounded, int4 overflow -> 500")
 def test_catalog_price_beyond_int4_is_422_not_500(client):
     r = client.post("/api/football/subscription-types",
                     json={"name": "EDGT huge", "duration_months": 1, "price": 2**31}, headers=_HDR)
     assert r.status_code == 422, r.status_code
+
+
+# ---------------------------------------------------------------- review nits
+
+
+def test_out_of_range_bounds_are_422_with_field(client, today):
+    group_id = _group()
+    r = client.post("/api/football/subscriptions/quote",
+                    json={"type_id": _fs_month(), "start_date": "1899-12-31"}, headers=_HDR)
+    assert r.status_code == 422 and r.get_json()["field"] == "start_date"
+    # A custom discount may not exceed the base price (1 месяц football = 28000 in the seed).
+    r = _create(client, _student(group_id), group_id, custom_discount_amount=10**6, custom_discount_reason="x",
+                actor_is_admin=True)
+    assert r.status_code == 422 and r.get_json()["field"] == "custom_discount_amount"
+    for body, field in (
+        ({"name": "EDGT d", "duration_months": 37, "price": 1}, "duration_months"),
+        ({"name": "EDGT p", "duration_months": 1, "price": 10_000_001}, "price"),
+        ({"name": "EDGT s", "duration_months": 1, "price": 1, "sort_order": 2**31}, "sort_order"),
+    ):
+        r = client.post("/api/football/subscription-types", json=body, headers=_HDR)
+        assert r.status_code == 422 and r.get_json()["field"] == field, (field, r.get_json())
+    r = client.post("/api/football/discount-types", json={"name": "EDGT a", "amount": 10_000_001}, headers=_HDR)
+    assert r.status_code == 422 and r.get_json()["field"] == "amount"
+
+
+def test_extend_waits_for_the_student_lock(client, today):
+    """extend/unfreeze take the same student row lock as create_subscription before the overlap check."""
+    group_id = _group()
+    student_id = _student(group_id)
+    sub = _active(client, student_id, group_id)
+    done = threading.Event()
+    worker = threading.Thread(target=lambda: (repo.extend(sub["id"], 2, "x", None), done.set()))
+    with _conn() as holder, holder.cursor() as cur:  # commit on exit releases the lock
+        cur.execute("SELECT 1 FROM academy_users WHERE id = %s FOR UPDATE", (student_id,))
+        worker.start()
+        assert not done.wait(0.7), "extend did not wait for the student lock"
+    worker.join(10)
+    assert done.is_set()
+    assert str(repo.get_subscription(sub["id"])["end_date"]) == "2027-02-12"
+
+
+def test_ungrouped_student_joins_sport_only_through_its_group(client, today):
+    football, boxing = _group(), _group("boxing")
+    ungrouped = _student(None, name="EDGT ungrouped")
+    # A boxing group does not make an ungrouped student subscribable from football.
+    r = _create(client, ungrouped, boxing)
+    assert r.status_code == 422 and r.get_json()["field"] == "student_id", r.get_json()
+    assert _sql("SELECT assigned_group_id FROM academy_users WHERE id = %s", (ungrouped,))[0] is None
+    # A football group reassigns them (spec §5.1 p.7).
+    r = _create(client, ungrouped, football)
+    assert r.status_code == 201, r.get_json()
+    assert _sql("SELECT assigned_group_id FROM academy_users WHERE id = %s", (ungrouped,))[0] == football
+
+
+def test_student_of_other_sport_is_not_found(client, today):
+    boxer = _student(_group("boxing"), name="EDGT boxer")
+    r = _create(client, boxer, _group())
+    assert r.status_code == 404

@@ -20,6 +20,7 @@ STATUSES = ("pending_payment", "active", "frozen", "cancelled")
 COMMENT_MAX = 2000
 REASON_MAX = 500
 EXTEND_MAX_DAYS = 90
+YEAR_MIN, YEAR_MAX = 1900, 2100  # accepted date range; keeps date math and int4 columns far from overflow
 
 
 class SubscriptionError(Exception):
@@ -243,6 +244,8 @@ def quote(
     elif custom_discount_amount is not None:
         discount_amount = custom_discount_amount
     base = sub_type["price"]
+    if custom_discount_amount is not None and custom_discount_amount > base:
+        raise _validation(f"custom_discount_amount must be an integer 0..{base} (the base price).")
     return {
         "base_price": base,
         "discount_amount": discount_amount,
@@ -367,7 +370,11 @@ def create_subscription(
                 raise SubscriptionError("NOT_FOUND", "Student not found.", 404)
             cur.execute("SELECT group_type FROM academy_groups WHERE id = %s", (group_id,))
             group = cur.fetchone()
-            if not group or group["group_type"] != sport:
+            group_in_sport = bool(group) and group["group_type"] == sport
+            if student["group_type"] is None and not group_in_sport:
+                # An ungrouped student joins this sport only through a group of it (spec §5.1 p.7).
+                raise _validation("student_id: student is not in this sport; choose a group of this sport.")
+            if not group_in_sport:
                 raise _validation("group_id: group not found in this sport.")
             _check_overlap(cur, student_id, start_date, end)
             if student["assigned_group_id"] != group_id:
@@ -474,6 +481,10 @@ def cancel(subscription_id: int, reason, actor) -> dict:
 
 def _shift_end(cur, row, days: int, extra_sql: str = "") -> date:
     new_end = row["end_date"] + timedelta(days=days)
+    if new_end.year > YEAR_MAX:
+        raise _validation(f"days: the end date would pass year {YEAR_MAX}.")
+    # Same student lock as create_subscription, so every overlap check of a student is serialized.
+    cur.execute("SELECT 1 FROM academy_users WHERE id = %s FOR UPDATE", (row["user_id"],))
     _check_overlap(cur, row["user_id"], row["start_date"], new_end, exclude_id=row["id"])
     cur.execute(f"UPDATE academy_subscriptions SET end_date = %s{extra_sql} WHERE id = %s", (new_end, row["id"]))
     return new_end

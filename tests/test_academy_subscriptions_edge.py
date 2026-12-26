@@ -177,9 +177,13 @@ def test_actor_is_admin_must_be_literal_true(client, today):
     assert r.status_code == 409 and r.get_json()["code"] == "STUDENT_HAS_PAYMENTS"
 
 
-def test_custom_discount_larger_than_price_floors_at_zero(client, today):
+def test_custom_discount_up_to_price_only(client, today):
     group_id = _group()
-    r = _create(client, _student(group_id), group_id, custom_discount_amount=99999, custom_discount_reason="free",
+    student_id = _student(group_id)
+    r = _create(client, student_id, group_id, custom_discount_amount=99999, custom_discount_reason="free",
+                actor_is_admin=True)
+    assert r.status_code == 422 and r.get_json()["field"] == "custom_discount_amount", r.get_json()
+    r = _create(client, student_id, group_id, custom_discount_amount=28000, custom_discount_reason="free",
                 actor_is_admin=True)
     assert r.status_code == 201, r.get_json()
     assert r.get_json()["data"]["subscription"]["final_price"] == 0

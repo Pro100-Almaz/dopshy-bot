@@ -67,6 +67,12 @@ def _nonempty_str(v) -> bool:
     return isinstance(v, str) and bool(v.strip())
 
 
+def _is_int4(v) -> bool:
+    return _is_int(v) and -(2**31) <= v < 2**31
+
+
+_MONEY_MAX = 10_000_000
+
 # kind -> {field: (validator, error message)}; `required` fields must be present on create.
 _RULES = {
     "trainers": {
@@ -76,17 +82,17 @@ _RULES = {
     "subscription_types": {
         "name": (_nonempty_str, "name must be a non-empty string."),
         "audience": (lambda v: v in ("child", "adult"), "audience must be 'child' or 'adult'."),
-        "duration_months": (lambda v: _is_int(v) and v >= 1, "duration_months must be an integer >= 1."),
-        "price": (lambda v: _is_int(v) and v >= 0, "price must be an integer >= 0."),
+        "duration_months": (lambda v: _is_int(v) and 1 <= v <= 36, "duration_months must be an integer 1..36."),
+        "price": (lambda v: _is_int(v) and 0 <= v <= _MONEY_MAX, f"price must be an integer 0..{_MONEY_MAX}."),
         "perks": (lambda v: v is None or isinstance(v, str), "perks must be a string."),
         "is_active": (lambda v: isinstance(v, bool), "is_active must be a boolean."),
-        "sort_order": (_is_int, "sort_order must be an integer."),
+        "sort_order": (_is_int4, "sort_order must be a 32-bit integer."),
     },
     "discount_types": {
         "name": (_nonempty_str, "name must be a non-empty string."),
-        "amount": (lambda v: _is_int(v) and v > 0, "amount must be an integer > 0."),
+        "amount": (lambda v: _is_int(v) and 0 < v <= _MONEY_MAX, f"amount must be an integer 1..{_MONEY_MAX}."),
         "is_active": (lambda v: isinstance(v, bool), "is_active must be a boolean."),
-        "sort_order": (_is_int, "sort_order must be an integer."),
+        "sort_order": (_is_int4, "sort_order must be a 32-bit integer."),
     },
 }
 _REQUIRED = {
@@ -179,9 +185,12 @@ def _date(body: dict, key: str, required: bool = True) -> date | None:
     if raw in (None, "") and not required:
         return None
     try:
-        return date.fromisoformat(raw)
+        value = date.fromisoformat(raw)
     except (TypeError, ValueError):
         raise repo.SubscriptionError("VALIDATION", f"{key} must be a YYYY-MM-DD date.", 422) from None
+    if not repo.YEAR_MIN <= value.year <= repo.YEAR_MAX:
+        raise repo.SubscriptionError("VALIDATION", f"{key} must be in years {repo.YEAR_MIN}..{repo.YEAR_MAX}.", 422)
+    return value
 
 
 def _opt_int(body: dict, key: str) -> int | None:
