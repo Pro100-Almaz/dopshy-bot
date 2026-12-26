@@ -1,21 +1,15 @@
 """
-Persistent conversation history — in-memory cache backed by SQLite.
+Persistent conversation history in SQLite — the store is the only truth.
 
-Strategy:
-  - Write-through: every mutation is immediately written to SQLite.
-  - Lazy load: a chat's history is fetched from DB on its first access
-    within a process lifetime, then kept in memory for fast reads.
-  - Thread-safe: a single lock guards both the cache and DB writes,
-    since Flask processes multiple webhook requests concurrently.
-
-SQLite is used over JSON files because it handles concurrent writes
-safely and requires no extra dependencies.
+There is no in-process cache: production runs `gunicorn --workers 2`, and a
+per-process copy goes stale as soon as the other worker serves a turn (then
+overwrites it on the next append). Every read hits SQLite; every append is a
+read-modify-write inside BEGIN IMMEDIATE so two workers can't lose a turn.
 """
 
 import json
 import os
 import sqlite3
-import threading
 from datetime import datetime
 from typing import TypedDict
 from zoneinfo import ZoneInfo
@@ -33,11 +27,6 @@ def _local_now() -> str:
 class Message(TypedDict):
     role: str       # "user" | "assistant"
     content: str
-
-
-_lock = threading.Lock()
-_cache: dict[str, list[Message]] = {}   # chat_id -> messages (hot cache)
-_loaded: set[str] = set()               # chat_ids already fetched from DB
 
 
 # ---------------------------------------------------------------------------
@@ -64,78 +53,83 @@ _init_db()
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _load_from_db(chat_id: str) -> list[Message]:
-    with sqlite3.connect(config.CONVERSATION_DB_PATH) as conn:
-        row = conn.execute(
-            "SELECT messages FROM conversations WHERE chat_id = ?", (chat_id,)
-        ).fetchone()
+def _connect() -> sqlite3.Connection:
+    # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE.
+    return sqlite3.connect(config.CONVERSATION_DB_PATH, isolation_level=None, timeout=5)
+
+
+def _save(conn: sqlite3.Connection, chat_id: str, messages: list[Message]) -> None:
+    conn.execute(
+        """
+        INSERT INTO conversations (chat_id, messages, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+            messages   = excluded.messages,
+            updated_at = excluded.updated_at
+        """,
+        (chat_id, json.dumps(messages, ensure_ascii=False), _local_now()),
+    )
+
+
+def _read(conn: sqlite3.Connection, chat_id: str) -> list[Message]:
+    row = conn.execute("SELECT messages FROM conversations WHERE chat_id = ?", (chat_id,)).fetchone()
     return json.loads(row[0]) if row else []
 
 
-def _save_to_db(chat_id: str, messages: list[Message]) -> None:
-    with sqlite3.connect(config.CONVERSATION_DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO conversations (chat_id, messages, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET
-                messages   = excluded.messages,
-                updated_at = excluded.updated_at
-            """,
-            (chat_id, json.dumps(messages, ensure_ascii=False), _local_now()),
-        )
-
-
-def _ensure_loaded(chat_id: str) -> None:
-    """Populate the cache from DB on the first access for this chat_id."""
-    if chat_id not in _loaded:
-        _cache[chat_id] = _load_from_db(chat_id)
-        _loaded.add(chat_id)
-
-
 # ---------------------------------------------------------------------------
-# Public API (same interface as before — no changes needed elsewhere)
+# Public API
 # ---------------------------------------------------------------------------
 
 def append_message(chat_id: str, role: str, content: str) -> None:
-    """Append a message and persist the updated history to SQLite."""
-    with _lock:
-        _ensure_loaded(chat_id)
-        _cache[chat_id].append({"role": role, "content": content})
-        if len(_cache[chat_id]) > config.MAX_HISTORY_MESSAGES:
-            _cache[chat_id] = _cache[chat_id][-config.MAX_HISTORY_MESSAGES:]
-        _save_to_db(chat_id, _cache[chat_id])
+    """Append a message; read-modify-write under a write lock across processes."""
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        messages = _read(conn, chat_id)
+        messages.append({"role": role, "content": content})
+        _save(conn, chat_id, messages[-config.MAX_HISTORY_MESSAGES:])
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 def get_history(chat_id: str) -> list[Message]:
-    """Return the conversation history, loading from DB if needed."""
-    with _lock:
-        _ensure_loaded(chat_id)
-        return list(_cache[chat_id])
+    """Return the conversation history, straight from SQLite."""
+    conn = _connect()
+    try:
+        return _read(conn, chat_id)
+    finally:
+        conn.close()
 
 
 def clear_history(chat_id: str) -> None:
-    """Delete all messages for a chat (e.g. user sends /reset)."""
-    with _lock:
-        _cache[chat_id] = []
-        _loaded.add(chat_id)
-        _save_to_db(chat_id, [])
+    """Delete all messages for a chat (e.g. user sends /reset). Bumps updated_at."""
+    conn = _connect()
+    try:
+        _save(conn, chat_id, [])
+    finally:
+        conn.close()
     from integrations import platform_prefill
     platform_prefill.release_offer(chat_id)
 
 
-def invalidate(chat_id: str) -> None:
-    """Drop the in-process cache for one chat so the next read hits SQLite.
+def last_activity(chat_id: str) -> datetime | None:
+    """When this chat last changed (Asia/Almaty), or None if it never existed.
 
-    The cache is per-process and loaded once per chat_id, but the app runs under
-    `gunicorn --workers 2`: a turn served by worker B is invisible to worker A's
-    cache, which would then serve a stale transcript AND feed the model a history
-    missing that turn. The agent-test console calls this before each turn, where
-    turns are deliberate and a re-read costs nothing.
+    Survives clear_history, which bumps updated_at.
     """
-    with _lock:
-        _loaded.discard(chat_id)
-        _cache.pop(chat_id, None)
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT updated_at FROM conversations WHERE chat_id = ?", (chat_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return datetime.fromisoformat(row[0]).replace(tzinfo=_LOCAL_TZ)
 
 
 def list_contacts(phone_number_id: str | None = None) -> list[dict]:

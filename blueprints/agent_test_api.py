@@ -23,7 +23,7 @@ from flask import Blueprint, jsonify, request
 
 import config
 from blueprints.manager_api import _manager_request_token, _rate_limited
-from chat.conversation import clear_history, get_history, invalidate
+from chat.conversation import clear_history, get_history
 from handlers.message_handler import handle_incoming_message
 from integrations import test_context
 from integrations.providers.payload import (
@@ -134,8 +134,6 @@ def get_session(session_id: int):
         return _not_found("Session not found.")
     # History comes from the pipeline's own store, so what is shown is exactly
     # what the agent will see as context on the next turn.
-    # Re-read from SQLite: another gunicorn worker may have served the last turn.
-    invalidate(session["chat_id"])
     messages = get_history(session["chat_id"])
     return _ok({"session": _session_json(session), "messages": messages})
 
@@ -194,10 +192,6 @@ def post_message(session_id: int):
         ),
     )
 
-    # Same reason as above: the pipeline is about to read this history as the
-    # model's context, so a stale cache would silently drop a turn from it.
-    invalidate(session["chat_id"])
-
     started = time.perf_counter()
     with test_context.console_session(session["test_phone"]) as (outbox, trace):
         try:
@@ -222,7 +216,6 @@ def post_message(session_id: int):
 
 def _reset(session: dict) -> dict:
     """Clear history, drop flow state, and purge the session's sandbox rows."""
-    invalidate(session["chat_id"])
     clear_history(session["chat_id"])
     for bot_name in agent_test_repo.BOT_NAMES:
         try:
