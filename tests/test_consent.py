@@ -53,6 +53,9 @@ def test_parse_answer(text, expected):
     ("✅ Иә", "yes"), ("❌ Басқа нөмір", "no"), ("другой", "no"), ("басқа", "no"),
     ("Да, но Kaspi на другом номере", "no"), ("да, у меня другого номера", "no"),
     ("Иә, бірақ Kaspi басқа нөмірде", "no"),
+    # the offer's consent words are not an answer to "bill this number?"
+    ("✅ Согласен", None), ("✅ Келісемін", None), ("согласна", None),
+    ("вдруг да", "yes"),
 ])
 def test_parse_same_number_answer(text, expected):
     assert consent_flow.parse_answer(text, same_number=True) == expected

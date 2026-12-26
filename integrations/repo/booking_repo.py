@@ -290,7 +290,8 @@ def claim_receipt_alerts(delay_s: int = 180) -> list[dict]:
                  WHERE receipt_alerted_at IS NULL
                    AND receipt_seen_at < NOW() - make_interval(secs => %s)
                    AND receipt_seen_at > NOW() - INTERVAL '1 hour'
-                   AND state = 'awaiting_payment'
+                   -- the TTL sweeper may expire the invoice inside the delay
+                   AND state IN ('awaiting_payment', 'unpaid', 'cancelled')
                    AND NOT is_test
                 RETURNING id, phone, customer_name, date, time_start, time_end,
                           field, format, state, payment_method

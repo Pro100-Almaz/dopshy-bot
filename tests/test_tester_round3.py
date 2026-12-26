@@ -30,9 +30,6 @@ def _set_state(bid, state):
 # Item 6
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="round-3 defect: a second tap of the offer button "
-                   "('✅ Согласен' / '✅ Келісемін') is read as 'yes' to the number question "
-                   "and bills the offered number without the client confirming it")
 @pytest.mark.parametrize("lang,agree", [("ru", "✅ Согласен"), ("kk", "✅ Келісемін")])
 def test_double_tap_on_offer_button_does_not_confirm_the_number(bot, apipay, monkeypatch, lang, agree):  # noqa: F811
     bid, _ = _confirm(monkeypatch, "2027-12-01", lang=lang)
@@ -77,9 +74,6 @@ def test_whitespace_caption_is_silent(bot, alerts):  # noqa: F811
     assert bot["out"] == [] and bot["llm"] == []
 
 
-@pytest.mark.xfail(strict=True, reason="round-3 defect: a receipt sent in the last 3 min before "
-                   "the invoice TTL expires is never alerted — the expiry sweeper moves the booking "
-                   "to 'unpaid' and claim_receipt_alerts only claims state='awaiting_payment'")
 def test_receipt_just_before_invoice_expiry_still_alerts(bot, alerts):  # noqa: F811
     bid = _booking("2027-12-11")
     message_handler.handle_incoming_message(

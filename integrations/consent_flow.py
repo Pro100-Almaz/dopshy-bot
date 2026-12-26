@@ -277,11 +277,15 @@ def _word_re(words: list[str]) -> re.Pattern:
 _NO_PHRASES = ("не соглас", "келіспей", "келиспей")
 # "Another number" — only meaningful as an answer to "same number as last time?".
 # Stems: «другой / другом / другого / другую», «басқа / баска».
-_OTHER_NUMBER_PHRASES = ("басқа", "баска", "друг")
+# Word-start only, so «вдруг» is not "another number".
+_OTHER_NUMBER_RE = re.compile(r"(?<!\w)(?:басқа|баска|друг)")
 _NO_RE = _word_re(["жоқ", "жок", "нет", "no", "отмена", "отменить", "бас тартамын"])
 _YES_RE = _word_re(["келісемін", "келисемин", "келісем", "согласен", "согласна",
                     "согласны", "иә", "ия", "иа", "да", "yes", "ok", "ок",
                     "жарайды", "дұрыс"])
+# "Bill this number?" takes only its own yes-words: a second tap of the offer's
+# «✅ Согласен / Келісемін» must not confirm a number the client never saw answered.
+_SAME_YES_RE = _word_re(["иә", "ия", "иа", "да", "yes", "ok", "ок", "жарайды", "дұрыс"])
 
 
 _CANCEL_PHRASES = ("отменить", "отмена", "бас тарт", "болдырма", "не подтверж", "растамаймын")
@@ -308,13 +312,13 @@ def parse_answer(text: str, same_number: bool = False) -> str | None:
     lower = (text or "").lower().strip()
     if not lower:
         return None
-    if same_number and any(p in lower for p in _OTHER_NUMBER_PHRASES):
+    if same_number and _OTHER_NUMBER_RE.search(lower):
         return "no"
     if "❌" in lower or any(p in lower for p in _NO_PHRASES) or _NO_RE.search(lower):
         return "no"
     # Words only, never the ✅ alone: the booking summary's own button
     # («Подтверждаю✅») tapped twice must not read as agreeing to the offer.
-    if _YES_RE.search(lower):
+    if (_SAME_YES_RE if same_number else _YES_RE).search(lower):
         return "yes"
     return None
 
