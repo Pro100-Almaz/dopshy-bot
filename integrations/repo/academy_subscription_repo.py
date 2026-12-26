@@ -5,6 +5,7 @@ import base64
 import binascii
 import calendar
 import os
+import re
 from datetime import date, timedelta
 
 import psycopg2.extras
@@ -24,13 +25,20 @@ EXTEND_MAX_DAYS = 90
 class SubscriptionError(Exception):
     """A business-rule failure the blueprint turns into {ok:false, code, message}."""
 
-    def __init__(self, code: str, message: str, status: int):
+    def __init__(self, code: str, message: str, status: int, field: str | None = None):
         super().__init__(message)
         self.code, self.message, self.status = code, message, status
+        self.field = field or (field_of(message) if status == 422 else None)
 
 
-def _validation(message: str) -> SubscriptionError:
-    return SubscriptionError("VALIDATION", message, 422)
+def field_of(message: str) -> str | None:
+    """The body field a 422 message is about: messages start with it ("days must be ...")."""
+    match = re.match(r"[a-z][a-z_]*\b", message)
+    return match.group(0) if match else None
+
+
+def _validation(message: str, field: str | None = None) -> SubscriptionError:
+    return SubscriptionError("VALIDATION", message, 422, field)
 
 
 def today() -> date:
@@ -220,7 +228,7 @@ def quote(
     if not sub_type or not sub_type["is_active"]:
         raise _validation("type_id: subscription type not found or inactive.")
     if discount_type_id is not None and custom_discount_amount is not None:
-        raise _validation("use either discount_type_id or custom_discount_amount, not both.")
+        raise _validation("use either discount_type_id or custom_discount_amount, not both.", "custom_discount_amount")
     if custom_discount_amount is not None and (
         not isinstance(custom_discount_amount, int) or isinstance(custom_discount_amount, bool)
         or custom_discount_amount < 0
@@ -288,13 +296,25 @@ def _check_overlap(cur, user_id: int, start: date, end: date, exclude_id: int | 
         (user_id, exclude_id, end, start),
     )
     if cur.fetchone():
-        raise SubscriptionError("SUBSCRIPTION_OVERLAP", "Dates overlap another subscription of this student.", 409)
+        raise SubscriptionError(
+            "SUBSCRIPTION_OVERLAP", "Dates overlap another subscription of this student.", 409, "start_date"
+        )
+
+
+# Subscription rows as the API returns them: the row (type_name, discount_name, created_by_name
+# are snapshots on it) plus the student's name/phone and the group name.
+_SUB_SELECT = """
+    SELECT s.*, u.child_name AS student_name, u.parent_phone, g.group_name
+    FROM academy_subscriptions s
+    JOIN academy_users u ON u.id = s.user_id
+    LEFT JOIN academy_groups g ON g.id = s.group_id
+"""
 
 
 def get_subscription(subscription_id: int) -> dict | None:
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("SELECT * FROM academy_subscriptions WHERE id = %s", (subscription_id,))
+            cur.execute(f"{_SUB_SELECT} WHERE s.id = %s", (subscription_id,))
             row = cur.fetchone()
             return _with_events(cur, [dict(row)])[0] if row else None
 
@@ -381,10 +401,10 @@ def list_student_subscriptions(student_id: int, sport: str | None = None) -> lis
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
-                """
-                SELECT * FROM academy_subscriptions
-                WHERE user_id = %s AND (%s::text IS NULL OR sport = %s)
-                ORDER BY start_date DESC, id DESC
+                f"""
+                {_SUB_SELECT}
+                WHERE s.user_id = %s AND (%s::text IS NULL OR s.sport = %s)
+                ORDER BY s.start_date DESC, s.id DESC
                 """,
                 (student_id, sport, sport),
             )
@@ -396,11 +416,8 @@ def list_subscriptions(sport: str, status: str | None = None) -> list[dict]:
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
-                """
-                SELECT s.*, u.child_name, u.parent_phone, g.group_name
-                FROM academy_subscriptions s
-                JOIN academy_users u ON u.id = s.user_id
-                LEFT JOIN academy_groups g ON g.id = s.group_id
+                f"""
+                {_SUB_SELECT}
                 WHERE s.sport = %s AND (%s::text IS NULL OR s.status = %s)
                 ORDER BY s.created_at, s.id
                 """,
@@ -824,6 +841,23 @@ def clean_parent_name(value) -> str | None:
     return value
 
 
+def _phone_taken(cur, phone: str) -> bool:
+    """Any spelling of `phone` already used by an academy parent (any sport) or a customer."""
+    variants = kz_phone_variants(phone)
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM academy_users WHERE parent_phone = ANY(%s)) "
+        "OR EXISTS (SELECT 1 FROM customers WHERE phone = ANY(%s)) AS taken",
+        (variants, variants),
+    )
+    return cur.fetchone()["taken"]
+
+
+def phone_taken(phone: str) -> bool:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            return _phone_taken(cur, phone)
+
+
 def update_client(sport: str, phone: str, actor, parent_name=_UNSET, new_phone=None) -> dict:
     """Edit an academy client (the parent behind `phone`) in one transaction.
 
@@ -868,14 +902,10 @@ def update_client(sport: str, phone: str, actor, parent_name=_UNSET, new_phone=N
                     _audit(cur, "customer", old_key, "parent_name", old_name, parent_name, actor)
             phone_now = old_key
             if new_key and new_key != old_key:
-                new = kz_phone_variants(new_key)
-                cur.execute(
-                    "SELECT EXISTS (SELECT 1 FROM academy_users WHERE parent_phone = ANY(%s)) "
-                    "OR EXISTS (SELECT 1 FROM customers WHERE phone = ANY(%s)) AS taken",
-                    (new, new),
-                )
-                if cur.fetchone()["taken"]:
-                    raise SubscriptionError("PHONE_TAKEN", "This phone already belongs to another client.", 409)
+                if _phone_taken(cur, new_key):
+                    raise SubscriptionError(
+                        "PHONE_TAKEN", "This phone already belongs to another client.", 409, "new_phone"
+                    )
                 cur.execute("UPDATE academy_users SET parent_phone = %s, updated_at = NOW() WHERE parent_phone = ANY(%s)",
                             (new_key, old))
                 cur.execute("UPDATE academy_trials SET phone = %s, updated_at = NOW() WHERE phone = ANY(%s)",

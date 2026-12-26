@@ -94,10 +94,10 @@ def _create(client, student_id, group_id, **extra):
 def _active(client, student_id, group_id, **extra) -> dict:
     r = _create(client, student_id, group_id, **extra)
     assert r.status_code == 201, r.get_json()
-    sub_id = r.get_json()["data"]["id"]
+    sub_id = r.get_json()["data"]["subscription"]["id"]
     r = client.post(f"/api/football/subscriptions/{sub_id}/confirm-payment", json={}, headers=_HDR)
     assert r.status_code == 200, r.get_json()
-    return r.get_json()["data"]
+    return r.get_json()["data"]["subscription"]
 
 
 # ---------------------------------------------------------------- B1 seeds / constraints (spec §4.1, §8.2)
@@ -152,9 +152,9 @@ def test_extend_days_and_reason_boundaries_accepted(client, today):
     sub = _active(client, _student(group_id), group_id)  # ends 2027-02-10
     url = f"/api/football/subscriptions/{sub['id']}/extend"
     r = client.post(url, json={"days": 1, "reason": "x" * 500}, headers=_HDR)
-    assert r.status_code == 200 and r.get_json()["data"]["end_date"] == "2027-02-11"
+    assert r.status_code == 200 and r.get_json()["data"]["subscription"]["end_date"] == "2027-02-11"
     r = client.post(url, json={"days": 90, "reason": "y"}, headers=_HDR)
-    assert r.status_code == 200 and r.get_json()["data"]["end_date"] == "2027-05-12"
+    assert r.status_code == 200 and r.get_json()["data"]["subscription"]["end_date"] == "2027-05-12"
     for bad in ({"days": True, "reason": "ok"}, {"days": 2.0, "reason": "ok"}, {"days": -1, "reason": "ok"},
                 {"days": 2, "reason": 123}):
         assert client.post(url, json=bad, headers=_HDR).status_code == 422, bad
@@ -182,7 +182,7 @@ def test_custom_discount_larger_than_price_floors_at_zero(client, today):
     r = _create(client, _student(group_id), group_id, custom_discount_amount=99999, custom_discount_reason="free",
                 actor_is_admin=True)
     assert r.status_code == 201, r.get_json()
-    assert r.get_json()["data"]["final_price"] == 0
+    assert r.get_json()["data"]["subscription"]["final_price"] == 0
 
 
 def test_quote_rejects_negative_custom_discount(client):
@@ -198,7 +198,7 @@ def test_unfreeze_same_day_adds_zero(client, today):
     sub = _active(client, _student(group_id), group_id)
     client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "a"}, headers=_HDR)
     data = client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "b"},
-                       headers=_HDR).get_json()["data"]
+                       headers=_HDR).get_json()["data"]["subscription"]
     assert data["end_date"] == "2027-02-10" and data["events"][-1]["days"] == 0
 
 
@@ -256,7 +256,7 @@ def test_student_subscriptions_other_sport_is_404(client, today):
 def test_subscription_queue_scoped_by_sport(client, today):
     group_id = _group()
     _create(client, _student(group_id), group_id)
-    boxing = client.get("/api/boxing/subscriptions?status=pending_payment", headers=_HDR).get_json()["data"]
+    boxing = client.get("/api/boxing/subscriptions?status=pending_payment", headers=_HDR).get_json()["data"]["subscriptions"]
     assert all(s["sport"] == "boxing" for s in boxing)
     assert client.get("/api/football/subscriptions?status=bogus", headers=_HDR).status_code == 400
 

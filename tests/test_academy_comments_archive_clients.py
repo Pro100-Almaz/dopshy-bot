@@ -94,7 +94,7 @@ def test_comment_has_author_and_time(client):
     assert created["author_email"] == "m@cact.kz" and created["created_at"] and created["attachment"] is None
 
     _comment(client, student_id, text="second")
-    listed = client.get(f"/api/football/students/{student_id}/comments", headers=_HDR).get_json()["data"]
+    listed = client.get(f"/api/football/students/{student_id}/comments", headers=_HDR).get_json()["data"]["comments"]
     assert [c["text"] for c in listed] == ["second", "болел неделю"]  # newest first
 
     assert _comment(client, student_id, text="   ").status_code == 422
@@ -319,7 +319,7 @@ def test_phone_change_detects_taken_in_other_format(client):
     _student(group_id, phone="+77011234567", name="CACT theirs")
 
     r = _patch_client(client, "77010000031", new_phone="87011234567", parent_name="Новое имя")
-    assert r.status_code == 409 and r.get_json()["code"] == "PHONE_TAKEN"
+    assert r.status_code == 409 and r.get_json()["code"] == "PHONE_TAKEN" and r.get_json()["field"] == "new_phone"
     assert _sql("SELECT parent_phone, parent_name FROM academy_users WHERE id = %s", (mine,)) == ("77010000031", None)
     assert _sql("SELECT COUNT(*) FROM academy_client_changes WHERE actor_email = 'm@cact.kz'") == (0,)
 

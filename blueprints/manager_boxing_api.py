@@ -228,7 +228,7 @@ def list_academy_users():
     if error:
         return error
 
-    users = academy_repo.get_users_by_type(group_type)
+    users = [u for u in academy_repo.get_users_by_type(group_type) if not u.get("archived_at")]
     return _ok({
         "user_fields": [
             "name",

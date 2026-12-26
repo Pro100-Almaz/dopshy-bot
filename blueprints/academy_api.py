@@ -29,8 +29,11 @@ def _not_found(message: str):
     return jsonify({"ok": False, "code": "NOT_FOUND", "message": message}), 404
 
 
-def _unprocessable(message: str):
-    return jsonify({"ok": False, "code": "VALIDATION", "message": message}), 422
+def _unprocessable(message: str, field: str | None = None):
+    body = {"ok": False, "code": "VALIDATION", "message": message}
+    if field := field or academy_subscription_repo.field_of(message):
+        body["field"] = field
+    return jsonify(body), 422
 
 
 def _conflict(message: str):
@@ -153,8 +156,11 @@ def _trainer_ref(trainer_id, full_name) -> dict | None:
     return {"id": trainer_id, "full_name": full_name} if trainer_id is not None else None
 
 
-def _trainer_fields(body: dict, group_type: str) -> tuple[dict, tuple | None]:
-    """Validate trainer_id / assistant_trainer_id: active and of this sport (or any sport)."""
+def _trainer_fields(body: dict, group_type: str, current: dict | None = None) -> tuple[dict, tuple | None]:
+    """Validate trainer_id / assistant_trainer_id: active and of this sport (or any sport).
+
+    A value equal to the group's `current` one is kept even if that trainer is now inactive.
+    """
     fields = {}
     for key in _TRAINER_KEYS:
         if key not in body:
@@ -165,6 +171,9 @@ def _trainer_fields(body: dict, group_type: str) -> tuple[dict, tuple | None]:
             continue
         if not isinstance(value, int) or isinstance(value, bool):
             return {}, _unprocessable(f"{key} must be an integer.")
+        if current is not None and value == current.get(key):
+            fields[key] = value
+            continue
         trainer = academy_subscription_repo.get_trainer(value, group_type)
         if not trainer or not trainer["is_active"]:
             return {}, _unprocessable(f"{key}: trainer not found, inactive or of another sport.")
@@ -348,7 +357,7 @@ def patch_group(sport: str, group_id: int):
     trainer_present = any(key in body for key in _TRAINER_KEYS)
     if not group_fields and not schedules_present and not trainer_present:
         return _invalid("No fields to update.")
-    trainer_fields, error = _trainer_fields(body, group_type)
+    trainer_fields, error = _trainer_fields(body, group_type, current=group)
     if error:
         return error
 
@@ -587,6 +596,32 @@ def _profile_fields(body: dict) -> tuple[dict, tuple | None]:
     return fields, None
 
 
+def _first_parent_phone(rest: dict, current: str | None):
+    """PATCH students may only set the first phone; changing one goes through PATCH /clients/{phone}.
+
+    Rewrites rest["parent_phone"] to the canonical spelling (an unchanged value stays as stored).
+    """
+    raw = rest["parent_phone"]
+    if raw is not None and not isinstance(raw, str):
+        return _unprocessable("parent_phone must be a string.")
+    new_key = academy_subscription_repo.kz_phone_key(raw) if raw and raw.strip() else None
+    if current:
+        if new_key == academy_subscription_repo.kz_phone_key(current):
+            rest["parent_phone"] = current
+            return None
+        return _unprocessable("parent_phone: change the phone via the client card (PATCH /clients/{phone}).")
+    if new_key is None:
+        rest["parent_phone"] = None
+        return None
+    if not 11 <= len(new_key) <= 15:
+        return _unprocessable("parent_phone must be a phone number.")
+    if academy_subscription_repo.phone_taken(new_key):
+        return jsonify({"ok": False, "code": "PHONE_TAKEN", "message": "This phone already belongs to another client.",
+                        "field": "parent_phone"}), 409
+    rest["parent_phone"] = new_key
+    return None
+
+
 @academy_api.patch("/api/<string:sport>/students/<int:student_id>")
 def patch_student(sport: str, student_id: int):
     group_type, error = _sport_arg(sport)
@@ -600,6 +635,10 @@ def patch_student(sport: str, student_id: int):
         return error
     rest = {k: v for k, v in body.items() if k not in (*_PROFILE_KEYS, "actor", "actor_is_admin")}
     before = academy_subscription_repo.student_snapshot(student_id) or {}
+    if "parent_phone" in rest:
+        error = _first_parent_phone(rest, before.get("parent_phone"))
+        if error:
+            return error
 
     if rest or not profile:
         patch, payload_error = normalize_user_payload(rest, creating=False)

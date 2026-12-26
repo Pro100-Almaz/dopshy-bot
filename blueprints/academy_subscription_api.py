@@ -24,12 +24,19 @@ def _ok(data, status: int = 200):
     return jsonify({"ok": True, "data": data}), status
 
 
-def _err(code: str, message: str, status: int):
-    return jsonify({"ok": False, "code": code, "message": message}), status
+def _err(code: str, message: str, status: int, field: str | None = None):
+    body = {"ok": False, "code": code, "message": message}
+    if field:
+        body["field"] = field  # the form field the frontend highlights
+    return jsonify(body), status
+
+
+def _exc(exc: repo.SubscriptionError):
+    return _err(exc.code, exc.message, exc.status, exc.field)
 
 
 def _validation(message: str):
-    return _err("VALIDATION", message, 422)
+    return _err("VALIDATION", message, 422, repo.field_of(message))
 
 
 def _not_found(message: str = "Not found."):
@@ -118,7 +125,7 @@ def _catalog_routes(kind: str, path: str) -> None:
     def do_list(sport: str):
         if err := _bad_sport(sport):
             return err
-        return _ok([_serialize(r) for r in list_fn(sport, include_inactive=_flag("include_inactive"))])
+        return _ok({kind: [_serialize(r) for r in list_fn(sport, include_inactive=_flag("include_inactive"))]})
 
     def do_create(sport: str):
         if err := _bad_sport(sport):
@@ -156,7 +163,7 @@ def _repo_call(fn, *args, status: int = 200, **kwargs):
     try:
         return _ok(_serialize_deep(fn(*args, **kwargs)), status)
     except repo.SubscriptionError as exc:
-        return _err(exc.code, exc.message, exc.status)
+        return _exc(exc)
 
 
 def _serialize_deep(value):
@@ -227,7 +234,7 @@ def create_subscription(sport: str):
             if body.get(key) is not None and not isinstance(body[key], str):
                 raise repo.SubscriptionError("VALIDATION", f"{key} must be a string.", 422)
         # Price fields (base_price, final_price, discount_amount) are never read from the body.
-        return repo.create_subscription(
+        return {"subscription": repo.create_subscription(
             sport,
             student_id=body["student_id"],
             group_id=body["group_id"],
@@ -240,7 +247,7 @@ def create_subscription(sport: str):
             custom_discount_reason=body.get("custom_discount_reason"),
             end_date=_date(body, "end_date", required=False),
             comment=body.get("comment"),
-        )
+        )}
 
     return _repo_call(run, status=201)
 
@@ -251,7 +258,7 @@ def student_subscriptions(sport: str, student_id: int):
         return err
     if not academy_repo.user_belongs_to_type(student_id, sport):
         return _not_found("Student not found.")
-    return _ok(_serialize_deep(repo.list_student_subscriptions(student_id, sport)))
+    return _ok({"subscriptions": _serialize_deep(repo.list_student_subscriptions(student_id, sport))})
 
 
 @academy_subscription_api.get("/api/<string:sport>/subscriptions")
@@ -261,7 +268,7 @@ def list_subscriptions(sport: str):
     status = request.args.get("status") or None
     if status is not None and status not in repo.STATUSES:
         return _err("INVALID", f"status must be one of {', '.join(repo.STATUSES)}.", 400)
-    return _ok(_serialize_deep(repo.list_subscriptions(sport, status)))
+    return _ok({"subscriptions": _serialize_deep(repo.list_subscriptions(sport, status))})
 
 
 _ACTIONS = {
@@ -282,7 +289,7 @@ def subscription_action(sport: str, subscription_id: int, action: str):
     existing = repo.get_subscription(subscription_id)
     if not existing or existing["sport"] != sport:
         return _not_found("Subscription not found.")
-    return _repo_call(_ACTIONS[action], subscription_id, _body())
+    return _repo_call(lambda: {"subscription": _ACTIONS[action](subscription_id, _body())})
 
 
 # ---------------------------------------------------------------- trial -> student
@@ -308,7 +315,7 @@ def list_comments(sport: str, student_id: int):
         return err
     if not academy_repo.user_belongs_to_type(student_id, sport):
         return _not_found("Student not found.")
-    return _ok(_serialize_deep(repo.list_comments(student_id)))
+    return _ok({"comments": _serialize_deep(repo.list_comments(student_id))})
 
 
 @academy_subscription_api.post("/api/<string:sport>/students/<int:student_id>/comments")
@@ -356,7 +363,7 @@ def delete_student(sport: str, student_id: int):
     try:
         repo.delete_student(student_id, actor_is_admin=_body().get("actor_is_admin") is True)
     except repo.SubscriptionError as exc:
-        return _err(exc.code, exc.message, exc.status)
+        return _exc(exc)
     return "", 204
 
 
