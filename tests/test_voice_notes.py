@@ -53,6 +53,33 @@ def test_ycloud_audio_parsed():
     assert p.media.mime_type == "audio/ogg; codecs=opus"
 
 
+def _meta_raw(msg_type, body):
+    return {"entry": [{"id": "waba-1", "changes": [{"value": {
+        "metadata": {"display_phone_number": "77000000001", "phone_number_id": "1"},
+        "contacts": [{"profile": {"name": "Client"}, "wa_id": "77001112233"}],
+        "messages": [{"from": "77001112233", "id": "wamid.C", "type": msg_type, msg_type: body}],
+    }}]}]}
+
+
+def _ycloud_raw(msg_type, body):
+    return {"whatsappInboundMessage": {
+        "id": "wamid.D", "from": "+77001112233", "fromUserId": "u1", "to": "+77000000001",
+        "type": msg_type, msg_type: body}}
+
+
+@pytest.mark.no_db
+@pytest.mark.parametrize("parse, raw", [(parse_meta, _meta_raw), (parser_ycloud, _ycloud_raw)])
+@pytest.mark.parametrize("msg_type", ["image", "document"])
+def test_media_caption_parsed_as_text(parse, raw, msg_type):
+    """A file's caption is the client's text; a file without one has none.
+    (A Meta document without a filename must not break parsing.)"""
+    body = {"id": "media-1", "mime_type": "application/pdf"}
+    p = parse(raw(msg_type, {**body, "caption": "Ертең бос уақыт бар ма?"}))
+    assert p.message_type == msg_type
+    assert p.text == "Ертең бос уақыт бар ма?"
+    assert parse(raw(msg_type, body)).text is None
+
+
 # --- download_media ---------------------------------------------------------
 
 @pytest.fixture

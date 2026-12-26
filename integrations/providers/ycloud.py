@@ -27,11 +27,14 @@ def parser_ycloud(raw: dict) -> IncomingWhatsAppMessage:
         )
 
         # YCloud sends text as {"body": "..."}; older payloads may send a plain
-        # string. Only present on text messages — absent on documents/media.
+        # string. Images/documents carry the client's text as a caption.
         text = None
         if msg_type == 'text':
             raw_text = message.get('text')
             text = raw_text.get('body') if isinstance(raw_text, dict) else raw_text
+        elif msg_type in ('image', 'document'):
+            # A file's caption is the client's text (handled like a typed message).
+            text = (message.get(msg_type) or {}).get('caption') or None
 
         media = None
         if msg_type == 'document':

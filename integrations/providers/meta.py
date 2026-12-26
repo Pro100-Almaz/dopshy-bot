@@ -37,13 +37,16 @@ def parse_meta(raw: dict) -> IncomingWhatsAppMessage:
         msg_type = msg['type']
 
         text = msg['text']['body'] if msg_type == 'text' else None
+        if msg_type in ('image', 'document'):
+            # A file's caption is the client's text (handled like a typed message).
+            text = msg[msg_type].get('caption') or None
 
         media = None
         if msg_type == 'document':
             media = WhatsAppMedia(
                 id=msg['document']["id"],
                 mime_type=msg['document']['mime_type'],
-                filename=msg['document']["filename"],
+                filename=msg['document'].get("filename"),
             )
         elif msg_type == 'audio':
             # Voice notes are type "audio" with audio.voice = true.
