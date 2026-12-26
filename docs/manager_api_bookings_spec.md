@@ -302,18 +302,21 @@ WhatsApp templates: `docs/whatsapp_templates.md`.
 | Contract instalments | **not covered** (open question) | on due date, as before |
 
 Two numbers: `phone` = contact (WhatsApp), `kaspi_phone` = payment number
-(default `phone`). Bot: the manager's `kaspi_phone` if given, else
-`customers.kaspi_phone` (last number billed successfully, asked «Шотты
-өткендегідей … жіберейін бе?»), else the WhatsApp number.
+(default `phone`). Bot: always asks before the invoice «Отправить счёт на этот
+номер X? Если Kaspi на другом номере — напишите его» (kk: «Kaspi шотын осы
+нөмірге жіберейік пе: X? …»), X = `customers.kaspi_phone` (last number billed
+successfully) or else the WhatsApp number; a typed number is billed instead.
+`customers.kaspi_phone` is returned (read-only) by `GET /api/manager/customers`
+and `/customers/<id>`; `bookings.kaspi_phone` by the booking endpoints.
 
 Payment number without Kaspi (bot dialog) → «Бұл нөмірде Kaspi табылмады. Төлем
 шотын қай нөмірге жіберейін? …» — the typed number is format-checked (bad format
-re-asked, not counted) and tried; at most `KASPI_PHONE_MAX_RETRIES` (2) asks. Still
+re-asked, not counted) and tried; exactly one such retry ask (fixed). Still
 no Kaspi after that, ApiPay unable to check, or a website payment number without
 Kaspi → **no refusal**: the client is told «Администратор сізбен байланысады»,
 bookings go `awaiting_payment` with `payment_method = link` for
 `LINK_PAYMENT_TTL_SECONDS`, the client gets `KASPI_PAYMENT_URL`, and
-`ADMIN_ALERT_PHONE` gets an alert to confirm the payment by its receipt. The
+`ADMIN_ALERT_PHONE` gets an alert to confirm the payment by hand. The
 website response carries `payment: {method: "link", url, amount, reason}`
 (`no_kaspi` | `check_failed`); with an invoice, `payment: {method:
 "kaspi_invoice", phone, amount}`. `NO_KASPI` is no longer returned by the batch.
@@ -324,6 +327,6 @@ website response carries `payment: {method: "link", url, amount, reason}`
 notify the client (`booking_edited`).
 
 Config: `OFFER_URL`, `OFFER_VERSION`, `CONSENT_TEXT_VERSION`,
-`CONSENT_TTL_SECONDS` (1800), `KASPI_PHONE_MAX_RETRIES` (2), `LINK_PAYMENT_TTL_SECONDS` (7200),
+`CONSENT_TTL_SECONDS` (1800), `LINK_PAYMENT_TTL_SECONDS` (7200),
 `ADMIN_ALERT_PHONE`, `WA_TEMPLATE_LANG` (ru), `WA_TEMPLATE_<PURPOSE>` for each
 template in `docs/whatsapp_templates.md`.

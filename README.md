@@ -55,12 +55,12 @@ Meta POST /webhook  →  Flask returns 200 immediately
                     │
         ┌───────────┴───────────┐
         │                       │
-   document (PDF receipt)   text message
+   photo / PDF (receipt?)   text message (or a file's caption)
         │                       │
         ▼                       ▼
-  submit_payment_proof()  booking_session.handle_booking_turn()
-   → validate receipt      ├─ detect_intent (my_booking / new_booking)
-   → confirm booking       ├─ deterministic step machine (Bot 1)
+  no reply (left unread)  booking_session.handle_booking_turn()
+   → receipt_seen_at;      ├─ detect_intent (my_booking / new_booking)
+     admin alert after 3m  ├─ deterministic step machine (Bot 1)
                            └─ on confirm: request_payment()
                                   → reserves slot in Postgres
                                   → Sheets upsert (background)
@@ -94,8 +94,6 @@ bot/
 │   ├── booking_service.py          # Only entry point for booking mutations
 │   ├── booking.py                  # Slot generation, free-window math
 │   ├── postgres.py                 # Connection pool + read queries + session CRUD
-│   ├── receipt_parser.py           # Kaspi/Halyk PDF parser
-│   ├── payment_validation.py       # Recipient + amount + date validation
 │   └── sheets.py                   # gspread: upsert/refresh/setup
 │
 ├── blueprints/
@@ -128,7 +126,7 @@ bot/
 │   ├── conftest.py                 # Auto-migrates + truncates between tests
 │   ├── test_booking.py / test_booking_service.py / test_booking_session.py
 │   ├── test_concurrency.py         # 50-thread race against EXCLUDE constraint
-│   ├── test_payment_validation.py / test_receipt_parser.py
+│   ├── test_receipt_alert.py       # files are silent; 3-min admin alert
 │   ├── test_manager_api.py / test_cancel_intent.py
 │
 ├── documents/                      # Knowledge base (Bot 1 only)
@@ -212,12 +210,8 @@ POSTGRES_DSN=postgresql://dopshy:changeme@localhost:5433/dopshy POSTGRES_MAX_CON
 | `BOOKING_TIMEZONE` | No | Default `Asia/Almaty` |
 | `BOOKING_SESSION_TTL` | No | Seconds, default 1800 |
 | `PAYMENT_TTL_SECONDS` | No | Slot-reservation window, default 3600 |
-| `PAYMENT_MIN_FRACTION` | No | Min share of price required on receipt, default `0.5` |
-| `PAYMENT_RECEIPT_MAX_AGE_HOURS` | No | Default 24 |
 | `CHROMA_DB_PATH` / `DOCUMENTS_PATH` / `CONVERSATION_DB_PATH` | No | Storage paths |
 | `PORT` | No | Default 5000 |
-
-Acceptable payment recipients (Kaspi БИНs and Halyk phone numbers) live in the `payment_recipients` table, not env — manage rows via SQL or the Apps Script Setup dialog.
 
 ---
 
@@ -241,11 +235,11 @@ new_booking intent (keyword or LLM tool)
    нет → cancel_booking → state=cancelled
 ```
 
-Subsequent **PDF document message** triggers `_handle_payment_receipt`:
-
-1. Download via Graph API → 2. `receipt_parser.parse_receipt` (detects Kaspi / Halyk) →
-3. `payment_validation.validate_receipt` (recipient → amount ≥ 50% → date within 24h) →
-4. On success: `submit_payment_proof` (UNIQUE `transaction_ref` — reused receipts get `PAYMENT_DUPLICATE`), booking flips to `confirmed`, Sheets refreshed.
+Payment is confirmed **only by the ApiPay webhook**. Receipt files (photo/PDF) are never read or answered:
+an image/document without a caption gets no reply and stays unread; a caption is handled as a normal
+text message. If the sender has an unpaid booking (`awaiting_consent`/`awaiting_payment`), it is stamped
+`receipt_seen_at`; when no ApiPay payment arrives within ~3 minutes, `sweeper.alert_unpaid_receipts`
+(1-minute job, atomic claim → `receipt_alerted_at`) sends one admin alert per client via `alert_admin`.
 
 Slot reservations that go unpaid past `reserved_until` and abandoned DRAFT rows are swept every 5 minutes by APScheduler in `app.py`, routed through `cancel_booking` so the audit log captures every transition.
 

@@ -11,17 +11,13 @@ Client gets a Kaspi Pay push notification and pays in-app. Driven entirely
 server-side via webhook. See `apipay.md` for the full flow, webhook contract,
 reconciliation, and cancellation/re-issue rules.
 
-**B. Manual PDF receipt (fallback / always available)**
-Client pays to a company Kaspi/Halyk account off-platform and uploads a PDF
-receipt via WhatsApp; the bot parses and validates it. Detailed in §3 below.
+**B. Payment link + admin (fallback)**
+When the payment number has no Kaspi (after one retry ask) or the Kaspi check
+fails, the client gets the Kaspi payment link and the admin is alerted; the
+admin confirms the booking by hand (`consent_flow.switch_to_link`).
 
-`config.APIPAY_ENABLED = bool(APIPAY_API_KEY and APIPAY_WEBHOOK_SECRET)`
-(`config.py:184`) — when false, the system runs receipt-only.
-
-Both paths write into the shared `payments` table (§4), and both are retired
-if the other succeeds first: `booking_service.submit_payment_proof`
-(`integrations/booking_service.py:266-278`) cancels any live ApiPay invoice
-once a receipt is accepted, so a client can't pay twice for one slot.
+Receipt files are **never read by the bot** (ТЗ item 5, Dec 2026): payment is
+confirmed only by the ApiPay webhook (or by an admin). See §3.
 
 ## 2. Booking state machine (payment-relevant states)
 
@@ -39,52 +35,27 @@ draft → awaiting_payment → confirmed
   still-open ApiPay invoice **before** releasing, so a client can't pay into a
   booking that no longer exists.
 
-## 3. Path B — manual receipt upload
+## 3. Receipt files (photo / PDF)
 
-**Files:** `integrations/receipt_parser.py` (PDF → structured fields),
-`integrations/payment_validation.py` (business validation),
-`handlers/message_handler.py:_handle_payment_receipt` (entry point),
-`integrations/booking_service.py:submit_payment_proof` / `reject_payment`.
+The old receipt reader (`receipt_parser` / `payment_validation` /
+`submit_payment_proof`) was removed. Now (`handlers/message_handler.py`):
 
-### Flow
+1. An image/document **without a caption** gets no reply and is left unread.
+   With a caption, the caption is handled as a normal text message.
+2. If the sender has an unpaid booking (`awaiting_consent` /
+   `awaiting_payment`), `booking_repo.mark_receipt_seen` stamps
+   `bookings.receipt_seen_at` (first file only; migration 074).
+3. `sweeper.alert_unpaid_receipts` (1-minute job in `app.py`, both workers)
+   claims, in one atomic `UPDATE … RETURNING`, bookings still unpaid 3+ min
+   after the file (and within the last hour), sets `receipt_alerted_at`, and
+   sends **one** admin alert per client via `client_notify.alert_admin`. A
+   booking paid via ApiPay meanwhile is `confirmed` and never alerted.
 
-1. Client sends a WhatsApp document while they have an `awaiting_payment`
-   booking (`booking_repo.get_awaiting_payment_booking`).
-2. PDF downloaded, then `receipt_parser.parse_receipt()` extracts fields with
-   no OCR — both banks produce text-based PDFs: `bank` (kaspi/halyk/unknown,
-   detected via localized markers), `amount`, `bin`, `name`, `phone`, `date`,
-   `ref` (receipt number, bank-specific regex). Both RU and KK label variants
-   are matched position-independently (label and value can be on separate
-   lines).
-3. `payment_validation.validate_receipt(booking, pdf)` checks, in order:
-   1. Bank recognized + amount parsed.
-   2. A receipt reference (`ref`) was extracted — required, dedup depends on it.
-   3. Recipient matches an active row in `payment_recipients` (by BIN, phone,
-      or name substring) — `booking_service.get_payment_recipients()`.
-   4. `amount >= config.PAYMENT_MIN` (10 000 ₸ flat minimum — note:
-      `config.PAYMENT_MIN_FRACTION` also exists but the current check path
-      enforces the flat `PAYMENT_MIN`, not a percentage of `price_total`).
-   5. Receipt has a date, within `config.PAYMENT_RECEIPT_MAX_AGE_HOURS` (24h)
-      of now, and not more than 10 minutes in the future (clock-skew allowance).
-4. **Reject** → `booking_service.reject_payment()` logs a `payments` row with
-   `status='rejected'`; booking **stays** `awaiting_payment` so the client can
-   retry within the TTL.
-5. **Accept** → `booking_service.submit_payment_proof()`:
-   - Inserts a `payments` row (`method='bank_transfer'`, `status='accepted'`).
-   - `transaction_ref` (the parsed receipt number) has a **UNIQUE** index → a
-     replayed/reused receipt raises `psycopg2.errors.UniqueViolation`, caught
-     and returned as `PAYMENT_DUPLICATE`. This is the anti-fraud mechanism for
-     this path — a receipt without a parseable `ref` is rejected upstream
-     specifically so it can never slip through the NULL-exempt partial unique
-     index.
-   - Booking → `confirmed` (both halves, for a day-crossing/transitive
-     booking).
-   - Any still-open ApiPay invoice for the booking is cancelled, so the
-     client can't also confirm the Kaspi push after paying by receipt.
+A file from a number with no unpaid booking only stays unread in the inbox.
 
 ## 4. Shared `payments` table
 
-Populated by both paths with a consistent shape: `booking_id, method
+Historical rows from the removed receipt path keep this shape: `booking_id, method
 ('apipay'|'bank_transfer'), bank, amount, transaction_ref, status
 ('accepted'|'rejected'), verified_by, verified_at, reject_reason`. This is
 what lets manager reporting treat ApiPay pushes and manual Kaspi/Halyk
@@ -93,7 +64,7 @@ transfers uniformly.
 ## 5. Pricing (separate from the avans)
 
 `handlers/payment/pricing.py` computes the **full booking price** (not the
-avans) — used for display and as the receipt-validation floor context:
+avans) — used for display:
 
 - `calculate_booking_price()` — time-of-day tiered pricing
   (`morning_day`/`evening`/`late_night`/`after_midnight`), per format
@@ -118,11 +89,6 @@ avans) — used for display and as the receipt-validation floor context:
 - **One invoice ↔ one batch, no partial amounts.** ApiPay can't reprice a
   live invoice, so any change to what a batch invoice covers means cancel +
   re-issue, never a mutation. See `apipay.md` §5a.
-- **Idempotency is transaction-scoped.** Both webhook claim+apply and
-  manual-receipt insert+confirm happen in one DB transaction each,
-  specifically to avoid a "claimed but not applied" window that would strand
-  a paid booking.
-- **`config.PAYMENT_MIN_FRACTION` exists but isn't wired into
-  `payment_validation.py`'s active check** — it only reads the flat
-  `config.PAYMENT_MIN`. Worth confirming intent before relying on it being a
-  percentage-of-price check.
+- **Idempotency is transaction-scoped.** Webhook claim+apply happens in one
+  DB transaction, specifically to avoid a "claimed but not applied" window
+  that would strand a paid booking.

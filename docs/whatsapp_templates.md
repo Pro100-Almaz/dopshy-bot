@@ -140,12 +140,12 @@ The "2 часа" is `LINK_PAYMENT_TTL_SECONDS`; change the text if you change it
 * **Contact number** — `phone`: the client's WhatsApp; every message goes here.
 * **Payment number** — `kaspi_phone`: where the Kaspi invoice goes. Defaults to
   the contact number. Website: the "Kaspi number" field. Admin: the
-  "Номер для оплаты (Kaspi)" field. Bot: the number billed last time (asked
-  "same number?") or the WhatsApp number.
+  "Номер для оплаты (Kaspi)" field. Bot: always asks before the invoice
+  «Отправить счёт на этот номер X? Если Kaspi на другом номере — напишите его»,
+  X = the number billed last time or else the WhatsApp number.
 
-If the payment number has no Kaspi, the bot asks for another number (at most
-`KASPI_PHONE_MAX_RETRIES` = 2 times; a badly formatted number is re-asked and not
-counted). If none has Kaspi — or ApiPay cannot check it, or it is the website's
+If the payment number has no Kaspi, the bot asks for another number exactly
+once (fixed; a badly formatted number is re-asked and not counted). If none has Kaspi — or ApiPay cannot check it, or it is the website's
 payment number — the booking is **not** refused: the client is told
 «Администратор сізбен байланысады» and it waits in `awaiting_payment` with `payment_method = link` for
 `LINK_PAYMENT_TTL_SECONDS` (2h), the client gets the payment link (template 6

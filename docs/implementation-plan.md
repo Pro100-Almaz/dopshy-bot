@@ -134,7 +134,7 @@ Raw psycopg2 via the existing `_conn()` context manager. Tests run against a rea
 - Each `_handle_step_*` → `update_draft()` as params are collected.
 - `_confirm_booking()` → `request_payment()` instead of `create_booking()`; on `conflict` show the existing "slot taken" message.
 
-### Phase 6 — Payment receipt upgrade
+### Phase 6 — Payment receipt upgrade (superseded Dec 2026: receipt reading removed; see `docs/payment_system.md` §3)
 **Files:** `handlers/message_handler.py`
 - `_handle_payment_receipt()` → `submit_payment_proof(booking_id, proof_media_id=<whatsapp media id>)`.
 - PDF verification stubbed OK. Sheet update triggered (Phase 7).
