@@ -1,9 +1,37 @@
 """Academy subscriptions, catalogs (trainers / subscription types / discount types)
 and student comments. All SQL for the 2026-12 academy-subscriptions feature."""
 
+import calendar
+from datetime import date, timedelta
+
 import psycopg2.extras
 
 from integrations.repo.postgres import _conn
+from integrations.repo.utils import phone_variants
+from utils import today_almaty
+
+PAYMENT_METHODS = ("kaspi_terminal", "kaspi_remote", "cash")
+STATUSES = ("pending_payment", "active", "frozen", "cancelled")
+COMMENT_MAX = 2000
+REASON_MAX = 500
+EXTEND_MAX_DAYS = 90
+
+
+class SubscriptionError(Exception):
+    """A business-rule failure the blueprint turns into {ok:false, code, message}."""
+
+    def __init__(self, code: str, message: str, status: int):
+        super().__init__(message)
+        self.code, self.message, self.status = code, message, status
+
+
+def _validation(message: str) -> SubscriptionError:
+    return SubscriptionError("VALIDATION", message, 422)
+
+
+def today() -> date:
+    """Today in Asia/Almaty. Tests monkeypatch this one function."""
+    return today_almaty()
 
 # ---------------------------------------------------------------- catalogs
 
@@ -143,3 +171,423 @@ def set_group_trainers(group_id: int, **fields) -> None:
                 f"UPDATE academy_groups SET {', '.join(sets)}, updated_at = NOW() WHERE id = %s",
                 [*values, group_id],
             )
+
+
+# ---------------------------------------------------------------- subscriptions
+
+
+def add_months(d: date, months: int) -> date:
+    """Same day `months` later, clamped to the month end (31.01 + 1 = 28/29.02)."""
+    index = d.month - 1 + months
+    year, month = d.year + index // 12, index % 12 + 1
+    return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
+
+
+def display_state(status: str, end_date: date) -> str:
+    if status != "active":
+        return status
+    left = (end_date - today()).days
+    if left < 0:
+        return "expired"
+    return "expiring" if left <= 3 else "active"
+
+
+def _actor(actor) -> tuple[str | None, str | None]:
+    actor = actor if isinstance(actor, dict) else {}
+    return actor.get("email"), actor.get("name")
+
+
+def _reason(reason) -> str:
+    text = reason.strip() if isinstance(reason, str) else ""
+    if not 1 <= len(text) <= REASON_MAX:
+        raise _validation(f"reason is required (1..{REASON_MAX} characters).")
+    return text
+
+
+def quote(
+    sport: str,
+    type_id: int,
+    discount_type_id: int | None,
+    start_date: date,
+    custom_discount_amount: int | None = None,
+) -> dict:
+    """Price from the catalog. Raises SubscriptionError(VALIDATION) on a bad type/discount."""
+    sub_type = _get("subscription_types", type_id, sport) if type_id is not None else None
+    if not sub_type or not sub_type["is_active"]:
+        raise _validation("type_id: subscription type not found or inactive.")
+    if discount_type_id is not None and custom_discount_amount is not None:
+        raise _validation("use either discount_type_id or custom_discount_amount, not both.")
+    discount_amount, discount_name = 0, None
+    if discount_type_id is not None:
+        discount = _get("discount_types", discount_type_id, sport)
+        if not discount or not discount["is_active"]:
+            raise _validation("discount_type_id: discount not found or inactive.")
+        discount_amount, discount_name = discount["amount"], discount["name"]
+    elif custom_discount_amount is not None:
+        discount_amount = custom_discount_amount
+    base = sub_type["price"]
+    return {
+        "base_price": base,
+        "discount_amount": discount_amount,
+        "final_price": max(base - discount_amount, 0),
+        "end_date": add_months(start_date, sub_type["duration_months"]),
+        "type_name": sub_type["name"],
+        "duration_months": sub_type["duration_months"],
+        "discount_name": discount_name,
+    }
+
+
+def _insert_event(cur, subscription_id: int, kind: str, actor, days=None, reason=None, old_end=None, new_end=None):
+    email, name = _actor(actor)
+    cur.execute(
+        """
+        INSERT INTO academy_subscription_events
+            (subscription_id, kind, days, reason, old_end_date, new_end_date, actor_email, actor_name)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (subscription_id, kind, days, reason, old_end, new_end, email, name),
+    )
+
+
+def _with_events(cur, rows: list[dict]) -> list[dict]:
+    if not rows:
+        return []
+    cur.execute(
+        "SELECT * FROM academy_subscription_events WHERE subscription_id = ANY(%s) ORDER BY created_at, id",
+        ([r["id"] for r in rows],),
+    )
+    events: dict[int, list[dict]] = {}
+    for event in cur.fetchall():
+        events.setdefault(event["subscription_id"], []).append(dict(event))
+    return [
+        {**r, "display_state": display_state(r["status"], r["end_date"]), "events": events.get(r["id"], [])}
+        for r in rows
+    ]
+
+
+def get_subscription(subscription_id: int) -> dict | None:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM academy_subscriptions WHERE id = %s", (subscription_id,))
+            row = cur.fetchone()
+            return _with_events(cur, [dict(row)])[0] if row else None
+
+
+def create_subscription(
+    sport: str,
+    student_id: int,
+    group_id: int,
+    type_id: int,
+    start_date: date,
+    payment_method: str,
+    actor,
+    discount_type_id: int | None = None,
+    custom_discount_amount: int | None = None,
+    custom_discount_reason: str | None = None,
+    end_date: date | None = None,
+    comment: str | None = None,
+) -> dict:
+    if payment_method not in PAYMENT_METHODS:
+        raise _validation(f"payment_method must be one of {', '.join(PAYMENT_METHODS)}.")
+    if custom_discount_amount is not None:
+        if not isinstance(custom_discount_amount, int) or custom_discount_amount < 0:
+            raise _validation("custom_discount_amount must be an integer >= 0.")
+        custom_discount_reason = _reason(custom_discount_reason)
+    else:
+        custom_discount_reason = None
+    if comment is not None and not comment.strip():
+        comment = None  # an empty textarea means "no comment"
+    if comment is not None and len(comment.strip()) > COMMENT_MAX:
+        raise _validation(f"comment must be 1..{COMMENT_MAX} characters.")
+    price = quote(sport, type_id, discount_type_id, start_date, custom_discount_amount)
+    auto_end = price["end_date"]
+    end = end_date or auto_end
+    if end < start_date:
+        raise _validation("end_date must not be before start_date.")
+    email, name = _actor(actor)
+
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.assigned_group_id, g.group_type
+                FROM academy_users u LEFT JOIN academy_groups g ON g.id = u.assigned_group_id
+                WHERE u.id = %s
+                FOR UPDATE OF u
+                """,
+                (student_id,),
+            )
+            student = cur.fetchone()
+            if not student or student["group_type"] not in (None, sport):
+                raise SubscriptionError("NOT_FOUND", "Student not found.", 404)
+            cur.execute("SELECT group_type FROM academy_groups WHERE id = %s", (group_id,))
+            group = cur.fetchone()
+            if not group or group["group_type"] != sport:
+                raise _validation("group_id: group not found in this sport.")
+            # Back-to-back is fine: a renewal may start on the previous end date.
+            cur.execute(
+                """
+                SELECT 1 FROM academy_subscriptions
+                WHERE user_id = %s AND status <> 'cancelled' AND start_date < %s AND end_date > %s
+                LIMIT 1
+                """,
+                (student_id, end, start_date),
+            )
+            if cur.fetchone():
+                raise SubscriptionError(
+                    "SUBSCRIPTION_OVERLAP", "Dates overlap another subscription of this student.", 409
+                )
+            if student["assigned_group_id"] != group_id:
+                cur.execute(
+                    "UPDATE academy_users SET assigned_group_id = %s, updated_at = NOW() WHERE id = %s",
+                    (group_id, student_id),
+                )
+            cur.execute(
+                """
+                INSERT INTO academy_subscriptions (
+                    sport, user_id, group_id, type_id, type_name, duration_months, start_date, end_date,
+                    base_price, discount_amount, final_price, discount_name, custom_discount_reason,
+                    payment_method, created_by_email, created_by_name
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    sport, student_id, group_id, type_id, price["type_name"], price["duration_months"], start_date,
+                    end, price["base_price"], price["discount_amount"], price["final_price"], price["discount_name"],
+                    custom_discount_reason, payment_method, email, name,
+                ),
+            )
+            subscription_id = cur.fetchone()["id"]
+            _insert_event(cur, subscription_id, "created", actor, new_end=end)
+            if end != auto_end:
+                _insert_event(cur, subscription_id, "dates_edited", actor, old_end=auto_end, new_end=end)
+            if comment is not None:
+                _insert_comment(cur, student_id, comment, actor)
+    recompute_subscribed(student_id)
+    return get_subscription(subscription_id)
+
+
+def list_student_subscriptions(student_id: int, sport: str | None = None) -> list[dict]:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT * FROM academy_subscriptions
+                WHERE user_id = %s AND (%s::text IS NULL OR sport = %s)
+                ORDER BY start_date DESC, id DESC
+                """,
+                (student_id, sport, sport),
+            )
+            return _with_events(cur, [dict(r) for r in cur.fetchall()])
+
+
+def list_subscriptions(sport: str, status: str | None = None) -> list[dict]:
+    """Subscriptions of a sport (optionally one status) with the student's name/phone and group."""
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT s.*, u.child_name, u.parent_phone, g.group_name
+                FROM academy_subscriptions s
+                JOIN academy_users u ON u.id = s.user_id
+                LEFT JOIN academy_groups g ON g.id = s.group_id
+                WHERE s.sport = %s AND (%s::text IS NULL OR s.status = %s)
+                ORDER BY s.created_at, s.id
+                """,
+                (sport, status, status),
+            )
+            return _with_events(cur, [dict(r) for r in cur.fetchall()])
+
+
+def _transition(subscription_id: int, allowed: tuple[str, ...], apply) -> dict:
+    """Lock the row, check its status, run `apply(cur, row)`, recompute `subscribed`."""
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM academy_subscriptions WHERE id = %s FOR UPDATE", (subscription_id,))
+            row = cur.fetchone()
+            if not row:
+                raise SubscriptionError("NOT_FOUND", "Subscription not found.", 404)
+            if row["status"] not in allowed:
+                raise SubscriptionError(
+                    "INVALID", f"Subscription is {row['status']}; allowed from: {', '.join(allowed)}.", 400
+                )
+            apply(cur, row)
+    recompute_subscribed(row["user_id"])
+    return get_subscription(subscription_id)
+
+
+def confirm_payment(subscription_id: int, actor) -> dict:
+    def apply(cur, row):
+        email, _ = _actor(actor)
+        cur.execute(
+            """
+            UPDATE academy_subscriptions
+            SET status = 'active', payment_confirmed_by_email = %s, payment_confirmed_at = NOW()
+            WHERE id = %s
+            """,
+            (email, row["id"]),
+        )
+        _insert_event(cur, row["id"], "payment_confirmed", actor)
+
+    return _transition(subscription_id, ("pending_payment",), apply)
+
+
+def cancel(subscription_id: int, reason, actor) -> dict:
+    reason = _reason(reason)
+
+    def apply(cur, row):
+        cur.execute("UPDATE academy_subscriptions SET status = 'cancelled' WHERE id = %s", (row["id"],))
+        _insert_event(cur, row["id"], "cancelled", actor, reason=reason)
+
+    return _transition(subscription_id, ("pending_payment", "active"), apply)
+
+
+def _shift_end(cur, row, days: int, extra_sql: str = "") -> date:
+    new_end = row["end_date"] + timedelta(days=days)
+    cur.execute(f"UPDATE academy_subscriptions SET end_date = %s{extra_sql} WHERE id = %s", (new_end, row["id"]))
+    return new_end
+
+
+def extend(subscription_id: int, days, reason, actor) -> dict:
+    if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= EXTEND_MAX_DAYS:
+        raise _validation(f"days must be an integer 1..{EXTEND_MAX_DAYS}.")
+    reason = _reason(reason)
+
+    def apply(cur, row):
+        new_end = _shift_end(cur, row, days)
+        _insert_event(cur, row["id"], "extended", actor, days=days, reason=reason, old_end=row["end_date"],
+                      new_end=new_end)
+
+    return _transition(subscription_id, ("active", "frozen"), apply)
+
+
+def freeze(subscription_id: int, reason, actor) -> dict:
+    reason = _reason(reason)
+
+    def apply(cur, row):
+        cur.execute(
+            "UPDATE academy_subscriptions SET status = 'frozen', frozen_since = %s WHERE id = %s",
+            (today(), row["id"]),
+        )
+        _insert_event(cur, row["id"], "frozen", actor, reason=reason)
+
+    return _transition(subscription_id, ("active",), apply)
+
+
+def unfreeze(subscription_id: int, reason, actor) -> dict:
+    reason = _reason(reason)
+
+    def apply(cur, row):
+        days = max((today() - (row["frozen_since"] or today())).days, 0)
+        new_end = _shift_end(cur, row, days, ", status = 'active', frozen_since = NULL")
+        _insert_event(cur, row["id"], "unfrozen", actor, days=days, reason=reason, old_end=row["end_date"],
+                      new_end=new_end)
+
+    return _transition(subscription_id, ("frozen",), apply)
+
+
+def recompute_subscribed(user_id: int | None = None) -> None:
+    """Mirror subscriptions into academy_users.subscribed (+ that student's trials).
+
+    Only students with at least one non-cancelled subscription are touched;
+    everyone else keeps the manual flag (all pre-launch subscribers).
+    subscribed = an active/frozen subscription with end_date >= today exists.
+    """
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.assigned_group_id, u.parent_phone, u.child_name,
+                       EXISTS (
+                           SELECT 1 FROM academy_subscriptions s
+                           WHERE s.user_id = u.id AND s.status IN ('active', 'frozen') AND s.end_date >= %s
+                       ) AS want
+                FROM academy_users u
+                WHERE EXISTS (SELECT 1 FROM academy_subscriptions s WHERE s.user_id = u.id AND s.status <> 'cancelled')
+                  AND (%s::int IS NULL OR u.id = %s)
+                """,
+                (today(), user_id, user_id),
+            )
+            # ponytail: one UPDATE pair per managed student; set-based SQL if academies grow to thousands.
+            for user in cur.fetchall():
+                cur.execute(
+                    "UPDATE academy_users SET subscribed = %s, updated_at = NOW() "
+                    "WHERE id = %s AND subscribed IS DISTINCT FROM %s",
+                    (user["want"], user["id"], user["want"]),
+                )
+                # Same trial matching as academy_repo.update_user_subscribed.
+                cur.execute(
+                    """
+                    UPDATE academy_trials SET subscribed = %s, updated_at = NOW()
+                    WHERE group_id = %s
+                      AND (phone = ANY(%s) OR lower(child_name) = lower(%s))
+                      AND subscribed IS DISTINCT FROM %s
+                    """,
+                    (user["want"], user["assigned_group_id"], phone_variants(user["parent_phone"]),
+                     user["child_name"], user["want"]),
+                )
+
+
+def current_subscriptions(user_ids: list[int]) -> dict[int, dict]:
+    """Per student: the non-cancelled subscription covering today, else the latest-ending one."""
+    if not user_ids:
+        return {}
+    now = today()
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT ON (user_id) user_id, id, status, start_date, end_date, final_price
+                FROM academy_subscriptions
+                WHERE user_id = ANY(%s) AND status <> 'cancelled'
+                ORDER BY user_id, (start_date <= %s AND end_date >= %s) DESC, end_date DESC, id DESC
+                """,
+                (list(user_ids), now, now),
+            )
+            return {
+                r["user_id"]: {
+                    "id": r["id"],
+                    "status": r["status"],
+                    "display_state": display_state(r["status"], r["end_date"]),
+                    "start_date": r["start_date"],
+                    "end_date": r["end_date"],
+                    "final_price": r["final_price"],
+                }
+                for r in cur.fetchall()
+            }
+
+
+def current_subscription(user_id: int) -> dict | None:
+    return current_subscriptions([user_id]).get(user_id)
+
+
+# ---------------------------------------------------------------- comments
+
+
+def _insert_comment(cur, user_id: int, text: str, actor) -> dict:
+    email, name = _actor(actor)
+    cur.execute(
+        """
+        INSERT INTO academy_student_comments (user_id, text, author_email, author_name)
+        VALUES (%s, %s, %s, %s)
+        RETURNING id, user_id, text, author_email, author_name, created_at
+        """,
+        (user_id, text.strip(), email, name),
+    )
+    return {**dict(cur.fetchone()), "attachment": None}
+
+
+def add_comment(user_id: int, text: str, actor) -> dict:
+    """Append a comment (append-only; attachments come with the comments task)."""
+    if not isinstance(text, str) or not 1 <= len(text.strip()) <= COMMENT_MAX:
+        raise _validation(f"text must be 1..{COMMENT_MAX} characters.")
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            return _insert_comment(cur, user_id, text, actor)
+
+
+def student_exists(student_id: int) -> bool:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM academy_users WHERE id = %s", (student_id,))
+            return cur.fetchone() is not None

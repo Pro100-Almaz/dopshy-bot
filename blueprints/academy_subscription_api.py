@@ -4,6 +4,8 @@ The backend enforces roles/permissions and injects `actor` (and `actor_is_admin`
 this blueprint trusts them because the request carries the service X-API-Key.
 """
 
+from datetime import date
+
 from flask import Blueprint, jsonify, request
 
 from blueprints.academy_api import _serialize
@@ -143,3 +145,139 @@ def _catalog_routes(kind: str, path: str) -> None:
 _catalog_routes("trainers", "trainers")
 _catalog_routes("subscription_types", "subscription-types")
 _catalog_routes("discount_types", "discount-types")
+
+
+# ---------------------------------------------------------------- subscriptions
+
+
+def _repo_call(fn, *args, status: int = 200, **kwargs):
+    try:
+        return _ok(_serialize_deep(fn(*args, **kwargs)), status)
+    except repo.SubscriptionError as exc:
+        return _err(exc.code, exc.message, exc.status)
+
+
+def _serialize_deep(value):
+    if isinstance(value, list):
+        return [_serialize_deep(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _serialize_deep(v) for k, v in _serialize(value).items()}
+    return value
+
+
+def _date(body: dict, key: str, required: bool = True) -> date | None:
+    raw = body.get(key)
+    if raw in (None, "") and not required:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except (TypeError, ValueError):
+        raise repo.SubscriptionError("VALIDATION", f"{key} must be a YYYY-MM-DD date.", 422) from None
+
+
+def _opt_int(body: dict, key: str) -> int | None:
+    value = body.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise repo.SubscriptionError("VALIDATION", f"{key} must be an integer.", 422)
+    return value
+
+
+def _custom_discount(body: dict) -> int | None:
+    """Only an admin (flag set by the backend) may send a manual discount."""
+    amount = _opt_int(body, "custom_discount_amount")
+    if amount is not None and body.get("actor_is_admin") is not True:
+        raise repo.SubscriptionError("FORBIDDEN", "custom_discount_amount is admin-only.", 403)
+    return amount
+
+
+@academy_subscription_api.post("/api/<string:sport>/subscriptions/quote")
+def quote_subscription(sport: str):
+    if err := _bad_sport(sport):
+        return err
+    body = _body()
+
+    def run():
+        result = repo.quote(
+            sport,
+            _opt_int(body, "type_id"),
+            _opt_int(body, "discount_type_id"),
+            _date(body, "start_date"),
+            _custom_discount(body),
+        )
+        return {k: result[k] for k in ("base_price", "discount_amount", "final_price", "end_date")}
+
+    return _repo_call(run)
+
+
+@academy_subscription_api.post("/api/<string:sport>/subscriptions")
+def create_subscription(sport: str):
+    if err := _bad_sport(sport):
+        return err
+    body = _body()
+
+    def run():
+        for key in ("student_id", "group_id", "type_id"):
+            if _opt_int(body, key) is None:
+                raise repo.SubscriptionError("VALIDATION", f"{key} is required.", 422)
+        for key in ("comment", "custom_discount_reason"):
+            if body.get(key) is not None and not isinstance(body[key], str):
+                raise repo.SubscriptionError("VALIDATION", f"{key} must be a string.", 422)
+        # Price fields (base_price, final_price, discount_amount) are never read from the body.
+        return repo.create_subscription(
+            sport,
+            student_id=body["student_id"],
+            group_id=body["group_id"],
+            type_id=body["type_id"],
+            start_date=_date(body, "start_date"),
+            payment_method=body.get("payment_method"),
+            actor=body.get("actor"),
+            discount_type_id=_opt_int(body, "discount_type_id"),
+            custom_discount_amount=_custom_discount(body),
+            custom_discount_reason=body.get("custom_discount_reason"),
+            end_date=_date(body, "end_date", required=False),
+            comment=body.get("comment"),
+        )
+
+    return _repo_call(run, status=201)
+
+
+@academy_subscription_api.get("/api/<string:sport>/students/<int:student_id>/subscriptions")
+def student_subscriptions(sport: str, student_id: int):
+    if err := _bad_sport(sport):
+        return err
+    if not repo.student_exists(student_id):
+        return _not_found("Student not found.")
+    return _ok(_serialize_deep(repo.list_student_subscriptions(student_id, sport)))
+
+
+@academy_subscription_api.get("/api/<string:sport>/subscriptions")
+def list_subscriptions(sport: str):
+    if err := _bad_sport(sport):
+        return err
+    status = request.args.get("status") or None
+    if status is not None and status not in repo.STATUSES:
+        return _err("INVALID", f"status must be one of {', '.join(repo.STATUSES)}.", 400)
+    return _ok(_serialize_deep(repo.list_subscriptions(sport, status)))
+
+
+_ACTIONS = {
+    "confirm-payment": lambda sid, body: repo.confirm_payment(sid, body.get("actor")),
+    "cancel": lambda sid, body: repo.cancel(sid, body.get("reason"), body.get("actor")),
+    "extend": lambda sid, body: repo.extend(sid, body.get("days"), body.get("reason"), body.get("actor")),
+    "freeze": lambda sid, body: repo.freeze(sid, body.get("reason"), body.get("actor")),
+    "unfreeze": lambda sid, body: repo.unfreeze(sid, body.get("reason"), body.get("actor")),
+}
+
+
+@academy_subscription_api.post("/api/<string:sport>/subscriptions/<int:subscription_id>/<string:action>")
+def subscription_action(sport: str, subscription_id: int, action: str):
+    if err := _bad_sport(sport):
+        return err
+    if action not in _ACTIONS:
+        return _not_found()
+    existing = repo.get_subscription(subscription_id)
+    if not existing or existing["sport"] != sport:
+        return _not_found("Subscription not found.")
+    return _repo_call(_ACTIONS[action], subscription_id, _body())

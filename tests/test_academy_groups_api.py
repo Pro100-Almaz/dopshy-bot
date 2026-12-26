@@ -178,6 +178,9 @@ def test_students_read_returns_assigned_group(monkeypatch, client):
         }],
     )
 
+    monkeypatch.setattr(
+        "blueprints.academy_api.academy_subscription_repo.current_subscriptions", lambda ids: {}
+    )
     response = client.get("/api/football/students", headers=_HDR)
 
     assert response.status_code == 200

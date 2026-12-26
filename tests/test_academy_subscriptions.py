@@ -6,6 +6,7 @@ TRUNCATE does not cover the academy tables.
 """
 
 import uuid
+from datetime import date
 
 import pytest
 from flask import Flask
@@ -184,3 +185,364 @@ def test_groups_filter_by_trainer_id(client):
     groups = client.get(f"/api/football/groups?trainer_id={trainer_id}", headers=_HDR).get_json()["data"]["groups"]
     ids = {g["group_id"] for g in groups}
     assert with_trainer in ids and without not in ids
+
+
+# ---------------------------------------------------------------- B3 subscriptions core
+
+
+@pytest.fixture()
+def today(monkeypatch):
+    """Pin repo.today(); call the returned setter to move the clock."""
+    state = {"d": date(2027, 1, 10)}
+    monkeypatch.setattr(repo, "today", lambda: state["d"])
+
+    def set_today(d: date) -> None:
+        state["d"] = d
+
+    return set_today
+
+
+def _type_id(sport: str, name: str, audience: str = "child") -> int:
+    return _sql("SELECT id FROM academy_subscription_types WHERE sport = %s AND name = %s AND audience = %s",
+                (sport, name, audience))[0]
+
+
+def _discount_id(name: str) -> int:
+    return _sql("SELECT id FROM academy_discount_types WHERE sport = 'football' AND name = %s", (name,))[0]
+
+
+def _fs_month() -> int:
+    return _type_id("football", "1 месяц")
+
+
+def _create(client, student_id, group_id, sport="football", **extra):
+    body = {
+        "student_id": student_id, "group_id": group_id, "type_id": _type_id(sport, "1 месяц")
+        if sport == "football" else _type_id(sport, "Топтық"),
+        "start_date": "2027-01-10", "payment_method": "kaspi_terminal", "actor": _ACTOR, **extra,
+    }
+    return client.post(f"/api/{sport}/subscriptions", json=body, headers=_HDR)
+
+
+def _active(client, student_id, group_id, **extra) -> dict:
+    r = _create(client, student_id, group_id, **extra)
+    assert r.status_code == 201, r.get_json()
+    sub_id = r.get_json()["data"]["id"]
+    r = client.post(f"/api/football/subscriptions/{sub_id}/confirm-payment", json={"actor": _ADMIN}, headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    return r.get_json()["data"]
+
+
+def _quote(client, sport, body):
+    r = client.post(f"/api/{sport}/subscriptions/quote", json=body, headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    return r.get_json()["data"]
+
+
+def test_quote_fs_one_month_28000(client):
+    q = _quote(client, "football", {"type_id": _fs_month(), "start_date": "2027-01-10"})
+    assert q == {"base_price": 28000, "discount_amount": 0, "final_price": 28000, "end_date": "2027-02-10"}
+
+
+def test_quote_box_child_group_30000(client):
+    q = _quote(client, "boxing", {"type_id": _type_id("boxing", "Топтық"), "start_date": "2027-01-10"})
+    assert q["final_price"] == 30000
+    q = _quote(client, "boxing", {"type_id": _type_id("boxing", "Топтық", "adult"), "start_date": "2027-01-10"})
+    assert q["final_price"] == 40000
+    # A football type is not quotable under boxing.
+    r = client.post("/api/boxing/subscriptions/quote", json={"type_id": _fs_month(), "start_date": "2027-01-10"},
+                    headers=_HDR)
+    assert r.status_code == 422
+
+
+def test_quote_with_discount_shows_base_discount_final(client):
+    q = _quote(client, "football", {"type_id": _fs_month(), "discount_type_id": _discount_id("Второй ребёнок"),
+                                    "start_date": "2027-01-10"})
+    assert (q["base_price"], q["discount_amount"], q["final_price"]) == (28000, 5000, 23000)
+
+
+def test_end_date_auto_one_month(client):
+    assert repo.add_months(date(2027, 1, 10), 1) == date(2027, 2, 10)
+    q = _quote(client, "football", {"type_id": _type_id("football", "3 месяца"), "start_date": "2027-01-10"})
+    assert q["end_date"] == "2027-04-10" and q["final_price"] == 75000
+
+
+def test_end_date_clamps_to_month_end():
+    assert repo.add_months(date(2027, 1, 31), 1) == date(2027, 2, 28)
+    assert repo.add_months(date(2028, 1, 31), 1) == date(2028, 2, 29)
+    assert repo.add_months(date(2027, 11, 30), 3) == date(2028, 2, 29)
+    assert repo.add_months(date(2027, 12, 15), 1) == date(2028, 1, 15)
+
+
+def test_create_starts_pending_payment_and_logs_created(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    r = _create(client, student_id, group_id, comment="  first month  ")
+    assert r.status_code == 201, r.get_json()
+    sub = r.get_json()["data"]
+    assert sub["status"] == "pending_payment" and sub["display_state"] == "pending_payment"
+    assert (sub["start_date"], sub["end_date"], sub["final_price"]) == ("2027-01-10", "2027-02-10", 28000)
+    assert sub["created_by_email"] == "m@x.kz" and sub["type_name"] == "1 месяц"
+    assert [e["kind"] for e in sub["events"]] == ["created"]
+    assert sub["events"][0]["actor_name"] == "manager"
+    assert _sql("SELECT text, author_email FROM academy_student_comments WHERE user_id = %s",
+                (student_id,)) == ("first month", "m@x.kz")
+
+    # A manually edited end date is logged as dates_edited.
+    other = _student(group_id, phone="+77010000002", name="SUBT kid2")
+    sub = _create(client, other, group_id, end_date="2027-02-15").get_json()["data"]
+    assert sub["end_date"] == "2027-02-15"
+    edited = sub["events"][1]
+    assert (edited["kind"], edited["old_end_date"], edited["new_end_date"]) == (
+        "dates_edited", "2027-02-10", "2027-02-15")
+
+    listed = client.get(f"/api/football/students/{student_id}/subscriptions", headers=_HDR).get_json()["data"]
+    assert len(listed) == 1 and listed[0]["events"][0]["kind"] == "created"
+    queue = client.get("/api/football/subscriptions?status=pending_payment", headers=_HDR).get_json()["data"]
+    assert {s["user_id"] for s in queue} >= {student_id, other}
+    assert next(s for s in queue if s["user_id"] == student_id)["child_name"] == "SUBT kid"
+
+
+def test_create_validation_errors(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    assert _create(client, student_id, group_id, payment_method="bitcoin").status_code == 422
+    assert _create(client, student_id, group_id, start_date="10.01.2027").status_code == 422
+    assert _create(client, student_id, group_id, end_date="2027-01-01").status_code == 422
+    assert _create(client, 999999, group_id).status_code == 404
+    assert _create(client, student_id, _group("boxing")).status_code == 422
+    # A boxing student cannot get a football subscription.
+    boxer = _student(_group("boxing"), phone="+77010000009")
+    assert _create(client, boxer, group_id).status_code == 404
+
+
+def test_price_snapshot_survives_catalog_change(client, today):
+    type_id = _sql("INSERT INTO academy_subscription_types (sport, name, duration_months, price) "
+                   "VALUES ('football', 'SUBT month', 1, 10000) RETURNING id")[0]
+    group_id = _group()
+    sub = _create(client, _student(group_id), group_id, type_id=type_id).get_json()["data"]
+    assert sub["final_price"] == 10000
+    client.patch(f"/api/football/subscription-types/{type_id}", json={"price": 15000, "name": "SUBT renamed"},
+                 headers=_HDR)
+    again = repo.get_subscription(sub["id"])
+    assert (again["base_price"], again["final_price"], again["type_name"]) == (10000, 10000, "SUBT month")
+
+
+def test_client_price_fields_ignored(client, today):
+    group_id = _group()
+    r = _create(client, _student(group_id), group_id, base_price=1, final_price=1, discount_amount=27999,
+                discount_name="fake")
+    sub = r.get_json()["data"]
+    assert (sub["base_price"], sub["discount_amount"], sub["final_price"], sub["discount_name"]) == (
+        28000, 0, 28000, None)
+
+
+def test_custom_discount_admin_only_with_reason(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    r = _create(client, student_id, group_id, custom_discount_amount=8000, custom_discount_reason="friend")
+    assert r.status_code == 403 and r.get_json()["code"] == "FORBIDDEN"
+    r = _create(client, student_id, group_id, custom_discount_amount=8000, actor_is_admin=True)
+    assert r.status_code == 422
+    r = _create(client, student_id, group_id, custom_discount_amount=8000, custom_discount_reason="friend",
+                actor_is_admin=True)
+    sub = r.get_json()["data"]
+    assert (sub["discount_amount"], sub["final_price"], sub["custom_discount_reason"]) == (8000, 20000, "friend")
+
+
+def test_overlap_rejected_409(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    assert _create(client, student_id, group_id).status_code == 201
+    r = _create(client, student_id, group_id, start_date="2027-02-01")
+    assert r.status_code == 409 and r.get_json()["code"] == "SUBSCRIPTION_OVERLAP"
+    # Back-to-back renewal (start on the previous end date) is allowed.
+    assert _create(client, student_id, group_id, start_date="2027-02-10").status_code == 201
+    # A cancelled subscription no longer blocks its dates.
+    sub_id = _sql("SELECT id FROM academy_subscriptions WHERE user_id = %s AND start_date = '2027-01-10'",
+                  (student_id,))[0]
+    client.post(f"/api/football/subscriptions/{sub_id}/cancel", json={"reason": "mistake"}, headers=_HDR)
+    assert _create(client, student_id, group_id, start_date="2027-01-12", end_date="2027-02-10").status_code == 201
+
+
+def test_create_reassigns_group(client, today):
+    old_group, new_group = _group(), _group()
+    student_id = _student(old_group)
+    sub = _create(client, student_id, new_group).get_json()["data"]
+    assert sub["group_id"] == new_group
+    assert _sql("SELECT assigned_group_id FROM academy_users WHERE id = %s", (student_id,))[0] == new_group
+    # A student without a group gets one.
+    orphan = _sql("INSERT INTO academy_users (child_name, parent_phone) VALUES ('SUBT orphan', '+77010000003') "
+                  "RETURNING id")[0]
+    assert _create(client, orphan, new_group).status_code == 201
+    assert _sql("SELECT assigned_group_id FROM academy_users WHERE id = %s", (orphan,))[0] == new_group
+
+
+def test_confirm_payment_activates_and_sets_subscribed(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    sub = _active(client, student_id, group_id)
+    assert sub["status"] == "active" and sub["payment_confirmed_by_email"] == "a@x.kz"
+    assert [e["kind"] for e in sub["events"]] == ["created", "payment_confirmed"]
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
+    # Confirming twice is rejected.
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/confirm-payment", json={}, headers=_HDR)
+    assert r.status_code == 400
+    # Wrong sport path is a 404.
+    assert client.post(f"/api/boxing/subscriptions/{sub['id']}/freeze", json={"reason": "x"},
+                       headers=_HDR).status_code == 404
+
+
+def test_extend_two_days(client, today):
+    group_id = _group()
+    sub = _active(client, _student(group_id), group_id, end_date="2027-01-31")
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/extend",
+                    json={"days": 2, "reason": "болел", "actor": _ADMIN}, headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    data = r.get_json()["data"]
+    assert data["end_date"] == "2027-02-02"
+    event = data["events"][-1]
+    assert (event["kind"], event["days"], event["reason"], event["old_end_date"], event["new_end_date"]) == (
+        "extended", 2, "болел", "2027-01-31", "2027-02-02")
+
+
+def test_extend_requires_reason(client, today):
+    group_id = _group()
+    sub = _active(client, _student(group_id), group_id)
+    url = f"/api/football/subscriptions/{sub['id']}/extend"
+    for body in ({"days": 2}, {"days": 2, "reason": "   "}, {"days": 2, "reason": "x" * 501},
+                 {"days": 0, "reason": "ok"}, {"days": 91, "reason": "ok"}, {"days": "2", "reason": "ok"}):
+        r = client.post(url, json=body, headers=_HDR)
+        assert r.status_code == 422, body
+    assert repo.get_subscription(sub["id"])["end_date"] == date(2027, 2, 10)
+
+
+def test_freeze_unfreeze_adds_frozen_days(client, today):
+    group_id = _group()
+    today(date(2027, 1, 1))
+    student_id = _student(group_id)
+    sub = _active(client, student_id, group_id, start_date="2026-12-20")
+    assert sub["end_date"] == "2027-01-20"
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "травма"}, headers=_HDR)
+    frozen = r.get_json()["data"]
+    assert (frozen["status"], frozen["frozen_since"]) == ("frozen", "2027-01-01")
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
+    today(date(2027, 1, 5))
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "вернулся"}, headers=_HDR)
+    data = r.get_json()["data"]
+    assert (data["status"], data["frozen_since"], data["end_date"]) == ("active", None, "2027-01-24")
+    assert (data["events"][-1]["kind"], data["events"][-1]["days"]) == ("unfrozen", 4)
+    # Freeze and unfreeze require a reason; unfreeze only from frozen.
+    assert client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={},
+                       headers=_HDR).status_code == 422
+    assert client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "x"},
+                       headers=_HDR).status_code == 400
+
+
+def test_extend_while_frozen_then_unfreeze(client, today):
+    group_id = _group()
+    today(date(2027, 1, 1))
+    sub = _active(client, _student(group_id), group_id, start_date="2026-12-31")
+    assert sub["end_date"] == "2027-01-31"
+    client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "a"}, headers=_HDR)
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/extend", json={"days": 2, "reason": "b"},
+                    headers=_HDR)
+    assert r.get_json()["data"]["end_date"] == "2027-02-02" and r.get_json()["data"]["status"] == "frozen"
+    today(date(2027, 1, 11))
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "c"}, headers=_HDR)
+    data = r.get_json()["data"]
+    assert data["end_date"] == "2027-02-12"  # +2 extend, +10 frozen, each once
+    assert [e["kind"] for e in data["events"]] == ["created", "payment_confirmed", "frozen", "extended", "unfrozen"]
+
+
+def test_cancel_requires_reason(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    sub = _active(client, student_id, group_id)
+    url = f"/api/football/subscriptions/{sub['id']}/cancel"
+    assert client.post(url, json={}, headers=_HDR).status_code == 422
+    r = client.post(url, json={"reason": "refund", "actor": _ADMIN}, headers=_HDR)
+    assert r.status_code == 200 and r.get_json()["data"]["status"] == "cancelled"
+    assert r.get_json()["data"]["events"][-1]["reason"] == "refund"
+    # The only subscription is cancelled → student is unmanaged again, flag left as is.
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
+
+
+def test_recompute_leaves_students_without_subscriptions_untouched(client, today):
+    group_id = _group()
+    legacy = _student(group_id, phone="+77010000004", name="SUBT legacy")
+    _sql("UPDATE academy_users SET subscribed = TRUE WHERE id = %s", (legacy,))
+    trial = _sql("INSERT INTO academy_trials (group_id, phone, child_name, trial_day, start_time, end_time, "
+                 "subscribed) VALUES (%s, '+77010000004', 'SUBT legacy', '2026-12-01', '10:00', '11:00', TRUE) "
+                 "RETURNING id", (group_id,))[0]
+    managed = _student(group_id)
+    _active(client, managed, group_id)
+
+    repo.recompute_subscribed()  # what the daily 00:10 job (app._recompute_academy_subscribed) runs
+    repo.recompute_subscribed(managed)
+    students = client.get("/api/football/students", headers=_HDR).get_json()["data"]["students"]
+
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (legacy,))[0] is True
+    assert _sql("SELECT subscribed FROM academy_trials WHERE id = %s", (trial,))[0] is True
+    row = next(s for s in students if s["id"] == legacy)
+    assert row["subscribed"] is True and row["current_subscription"] is None
+
+
+def test_recompute_expired_sets_false_on_user_and_trials(client, today):
+    group_id = _group()
+    student_id = _student(group_id, phone="+77010000005", name="SUBT expired")
+    trial = _sql("INSERT INTO academy_trials (group_id, phone, child_name, trial_day, start_time, end_time) "
+                 "VALUES (%s, '77010000005', 'SUBT expired', '2026-12-01', '10:00', '11:00') RETURNING id",
+                 (group_id,))[0]
+    _active(client, student_id, group_id)
+    assert _sql("SELECT subscribed FROM academy_trials WHERE id = %s", (trial,))[0] is True
+    today(date(2027, 2, 10))
+    repo.recompute_subscribed()
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True  # last day
+    today(date(2027, 2, 11))
+    repo.recompute_subscribed()
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is False
+    assert _sql("SELECT subscribed FROM academy_trials WHERE id = %s", (trial,))[0] is False
+
+
+def test_display_state_expiring_and_expired(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    _active(client, student_id, group_id)  # 2027-01-10 .. 2027-02-10
+
+    def state():
+        students = client.get("/api/football/students", headers=_HDR).get_json()["data"]["students"]
+        return next(s for s in students if s["id"] == student_id)["current_subscription"]["display_state"]
+
+    today(date(2027, 2, 6))
+    assert state() == "active"
+    today(date(2027, 2, 7))
+    assert state() == "expiring"
+    today(date(2027, 2, 10))
+    assert state() == "expiring"
+    today(date(2027, 2, 11))
+    assert state() == "expired"
+    assert repo.display_state("frozen", date(2000, 1, 1)) == "frozen"
+
+
+def test_students_list_new_fields_and_archived_filter(client, today):
+    group_id = _group()
+    active_id = _student(group_id)
+    archived_id = _student(group_id, phone="+77010000006", name="SUBT archived")
+    _sql("UPDATE academy_users SET archived_at = NOW(), parent_name = 'Мама', child_birth_date = '2018-05-01' "
+         "WHERE id = %s", (archived_id,))
+    sub = _create(client, active_id, group_id).get_json()["data"]
+
+    listed = {s["id"]: s for s in client.get("/api/football/students", headers=_HDR).get_json()["data"]["students"]}
+    assert active_id in listed and archived_id not in listed
+    current = listed[active_id]["current_subscription"]
+    assert current == {"id": sub["id"], "status": "pending_payment", "display_state": "pending_payment",
+                       "start_date": "2027-01-10", "end_date": "2027-02-10", "final_price": 28000}
+    assert {"parent_name", "child_birth_date", "archived_at"} <= set(listed[active_id])
+
+    archived = {s["id"]: s for s in
+                client.get("/api/football/students?archived=true", headers=_HDR).get_json()["data"]["students"]}
+    assert set(archived) & {active_id, archived_id} == {archived_id}
+    assert archived[archived_id]["parent_name"] == "Мама"
+    assert archived[archived_id]["child_birth_date"] == "2018-05-01"
+    assert archived[archived_id]["archived_at"]

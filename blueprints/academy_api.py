@@ -244,6 +244,9 @@ def _student(row: dict) -> dict:
         "subscribed": row.get("subscribed"),
         "experience": row.get("experience"),
         "school_shift": row.get("school_shift"),
+        "parent_name": row.get("parent_name"),
+        "child_birth_date": row.get("child_birth_date"),
+        "archived_at": row.get("archived_at"),
     })
 
 
@@ -441,8 +444,17 @@ def list_students(sport: str):
     group_type, error = _sport_arg(sport)
     if error:
         return error
-    rows = academy_repo.get_users_by_type(group_type)
-    return _ok({"students": [_student(row) for row in _subscribed_filter(rows)]})
+    archived = (request.args.get("archived") or "").strip().lower() in {"true", "1"}
+    rows = [row for row in academy_repo.get_users_by_type(group_type) if bool(row.get("archived_at")) is archived]
+    rows = _subscribed_filter(rows)
+    current = academy_subscription_repo.current_subscriptions([row["id"] for row in rows])
+    students = []
+    for row in rows:
+        student = _student(row)
+        sub = current.get(row["id"])
+        student["current_subscription"] = _serialize(sub) if sub else None
+        students.append(student)
+    return _ok({"students": students})
 
 
 @academy_api.post("/api/<string:sport>/students")

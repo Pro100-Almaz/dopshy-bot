@@ -62,6 +62,8 @@ from blueprints.manager_boxing_api import manager_boxing_api  # noqa: E402
 app.register_blueprint(manager_boxing_api)
 from blueprints.academy_api import academy_api  # noqa: E402
 app.register_blueprint(academy_api)
+from blueprints.academy_subscription_api import academy_subscription_api  # noqa: E402
+app.register_blueprint(academy_subscription_api)
 from blueprints.document_api import document_api  # noqa: E402
 app.register_blueprint(document_api)
 # Admin agent-test console (browser-facing, via the backend proxy).
@@ -248,6 +250,17 @@ def _purge_agent_test_orphans() -> None:
         logger.error("[AGENT-TEST] Orphan purge failed: %s", exc)
 
 
+def _recompute_academy_subscribed() -> None:
+    """Flip `subscribed` off for students whose subscription ended yesterday."""
+    if not config.POSTGRES_DSN:
+        return
+    try:
+        from integrations.repo import academy_subscription_repo
+        academy_subscription_repo.recompute_subscribed()
+    except Exception as exc:  # noqa: BLE001 — a housekeeping job must not crash
+        logger.error("[ACADEMY] subscribed recompute failed: %s", exc)
+
+
 _scheduler = BackgroundScheduler(timezone=config.BOOKING_TIMEZONE)
 _scheduler.add_job(
     _scheduled_sheet_refresh,
@@ -293,6 +306,12 @@ _scheduler.add_job(
     trigger="cron",
     hour=4,
     minute=30,
+)
+_scheduler.add_job(
+    _recompute_academy_subscribed,
+    trigger="cron",
+    hour=0,
+    minute=10,
 )
 _scheduler.start()
 
