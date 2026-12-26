@@ -1,11 +1,15 @@
 """Academy subscriptions, catalogs (trainers / subscription types / discount types)
 and student comments. All SQL for the 2026-12 academy-subscriptions feature."""
 
+import base64
+import binascii
 import calendar
+import os
 from datetime import date, timedelta
 
 import psycopg2.extras
 
+from integrations import academy_attachments
 from integrations.repo.postgres import _conn
 from integrations.repo.utils import phone_variants
 from utils import today_almaty
@@ -564,26 +568,121 @@ def current_subscription(user_id: int) -> dict | None:
 # ---------------------------------------------------------------- comments
 
 
-def _insert_comment(cur, user_id: int, text: str, actor) -> dict:
+ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024
+_MAGIC = ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG\r\n\x1a\n", "image/png"), (b"%PDF-", "application/pdf"))
+ATTACHMENT_MIMES = ("image/jpeg", "image/png", "image/webp", "application/pdf")
+
+
+def _sniff_mime(data: bytes) -> str | None:
+    """The real type from the magic bytes; the client's declared mime is not trusted."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return next((mime for magic, mime in _MAGIC if data.startswith(magic)), None)
+
+
+def _decode_attachment(attachment) -> tuple[bytes, str, str]:
+    """{name, mime, base64} -> (bytes, sniffed mime, safe name). Raises VALIDATION."""
+    if not isinstance(attachment, dict) or not isinstance(attachment.get("base64"), str):
+        raise _validation("attachment must be {name, mime, base64}.")
+    if attachment.get("mime") not in (None, *ATTACHMENT_MIMES):
+        raise _validation(f"attachment: allowed types are {', '.join(ATTACHMENT_MIMES)}.")
+    raw = attachment["base64"]
+    raw = raw.split(",", 1)[1] if raw.startswith("data:") else raw  # tolerate a data: URL
+    if len(raw) > ATTACHMENT_MAX_BYTES * 4 // 3 + 4:
+        raise _validation("attachment: file is larger than 5 MB.")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise _validation("attachment: base64 is invalid.") from None
+    if len(data) > ATTACHMENT_MAX_BYTES:
+        raise _validation("attachment: file is larger than 5 MB.")
+    mime = _sniff_mime(data)
+    if mime is None:
+        raise _validation(f"attachment: allowed types are {', '.join(ATTACHMENT_MIMES)}.")
+    name = os.path.basename(str(attachment.get("name") or "").replace("\\", "/")).strip()[:200] or "attachment"
+    return data, mime, name
+
+
+def _comment_out(row: dict) -> dict:
+    row = dict(row)
+    path, mime, name = row.pop("attachment_path", None), row.pop("attachment_mime", None), row.pop(
+        "attachment_name", None)
+    row["attachment"] = {"name": name, "mime": mime} if path else None
+    return row
+
+
+_COMMENT_COLS = "id, user_id, text, author_email, author_name, created_at, attachment_path, attachment_mime, " \
+    "attachment_name"
+
+
+def _insert_comment(cur, user_id: int, text: str, actor, attachment: tuple[str, str, str] | None = None) -> dict:
     email, name = _actor(actor)
+    path, mime, file_name = attachment or (None, None, None)
     cur.execute(
-        """
-        INSERT INTO academy_student_comments (user_id, text, author_email, author_name)
-        VALUES (%s, %s, %s, %s)
-        RETURNING id, user_id, text, author_email, author_name, created_at
+        f"""
+        INSERT INTO academy_student_comments
+            (user_id, text, author_email, author_name, attachment_path, attachment_mime, attachment_name)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        RETURNING {_COMMENT_COLS}
         """,
-        (user_id, text.strip(), email, name),
+        (user_id, text.strip(), email, name, path, mime, file_name),
     )
-    return {**dict(cur.fetchone()), "attachment": None}
+    return _comment_out(cur.fetchone())
 
 
-def add_comment(user_id: int, text: str, actor) -> dict:
-    """Append a comment (append-only; attachments come with the comments task)."""
+def add_comment(user_id: int, text: str, actor, attachment=None) -> dict:
+    """Append a comment (append-only: there is no update or delete).
+
+    `attachment` is {name, mime, base64}: JPEG/PNG/WEBP/PDF by magic bytes, up to 5 MB.
+    """
     if not isinstance(text, str) or not 1 <= len(text.strip()) <= COMMENT_MAX:
         raise _validation(f"text must be 1..{COMMENT_MAX} characters.")
+    stored = None
+    if attachment is not None:
+        data, mime, name = _decode_attachment(attachment)
+        stored = (academy_attachments.save(data), mime, name)
+    try:
+        with _conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                return _insert_comment(cur, user_id, text, actor, stored)
+    except Exception:
+        if stored:
+            academy_attachments.delete(stored[0])
+        raise
+
+
+def list_comments(user_id: int) -> list[dict]:
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            return _insert_comment(cur, user_id, text, actor)
+            cur.execute(
+                f"SELECT {_COMMENT_COLS} FROM academy_student_comments WHERE user_id = %s "
+                "ORDER BY created_at DESC, id DESC",
+                (user_id,),
+            )
+            return [_comment_out(r) for r in cur.fetchall()]
+
+
+def get_attachment(comment_id: int, sport: str | None = None) -> tuple[bytes, str, str] | None:
+    """(bytes, mime, name) of a comment's file, scoped to the student's sport. None if absent."""
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT c.attachment_path, c.attachment_mime, c.attachment_name
+                FROM academy_student_comments c
+                JOIN academy_users u ON u.id = c.user_id
+                LEFT JOIN academy_groups g ON g.id = u.assigned_group_id
+                WHERE c.id = %s AND c.attachment_path IS NOT NULL AND (%s::text IS NULL OR g.group_type = %s)
+                """,
+                (comment_id, sport, sport),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    try:
+        return academy_attachments.load(row["attachment_path"]), row["attachment_mime"], row["attachment_name"]
+    except FileNotFoundError:
+        return None
 
 
 def student_exists(student_id: int) -> bool:

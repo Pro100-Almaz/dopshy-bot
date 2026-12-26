@@ -5,8 +5,9 @@ this blueprint trusts them because the request carries the service X-API-Key.
 """
 
 from datetime import date
+from io import BytesIO
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 
 from blueprints.academy_api import _serialize
 from blueprints.manager_api import _authenticate
@@ -296,3 +297,37 @@ def trial_to_student(sport: str, trial_id: int):
         return _not_found("Trial not found.")
     student_id = academy_repo.find_or_create_user_for_trial(trial_id)
     return _ok({"student_id": student_id}) if student_id is not None else _not_found("Trial not found.")
+
+
+# ---------------------------------------------------------------- comments (append-only)
+
+
+@academy_subscription_api.get("/api/<string:sport>/students/<int:student_id>/comments")
+def list_comments(sport: str, student_id: int):
+    if err := _bad_sport(sport):
+        return err
+    if not academy_repo.user_belongs_to_type(student_id, sport):
+        return _not_found("Student not found.")
+    return _ok(_serialize_deep(repo.list_comments(student_id)))
+
+
+@academy_subscription_api.post("/api/<string:sport>/students/<int:student_id>/comments")
+def add_comment(sport: str, student_id: int):
+    if err := _bad_sport(sport):
+        return err
+    if not academy_repo.user_belongs_to_type(student_id, sport):
+        return _not_found("Student not found.")
+    body = _body()
+    return _repo_call(repo.add_comment, student_id, body.get("text"), body.get("actor"), body.get("attachment"),
+                      status=201)
+
+
+@academy_subscription_api.get("/api/<string:sport>/comments/<int:comment_id>/attachment")
+def comment_attachment(sport: str, comment_id: int):
+    if err := _bad_sport(sport):
+        return err
+    found = repo.get_attachment(comment_id, sport)
+    if not found:
+        return _not_found("Attachment not found.")
+    data, mime, name = found
+    return send_file(BytesIO(data), mimetype=mime, download_name=name, as_attachment=False)
