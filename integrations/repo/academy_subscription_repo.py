@@ -459,7 +459,7 @@ def list_subscriptions(sport: str, status: str | None = None) -> list[dict]:
             return _with_events(cur, [dict(r) for r in cur.fetchall()])
 
 
-def _transition(subscription_id: int, allowed: tuple[str, ...], apply, wrong_state: str = "INVALID_STATE") -> dict:
+def _transition(subscription_id: int, allowed: tuple[str, ...], apply, wrong_state="INVALID_STATE") -> dict:
     """Lock the row, check its status (409 `wrong_state` otherwise), run `apply(cur, row)`, recompute `subscribed`."""
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -468,8 +468,9 @@ def _transition(subscription_id: int, allowed: tuple[str, ...], apply, wrong_sta
             if not row:
                 raise SubscriptionError("NOT_FOUND", "Subscription not found.", 404)
             if row["status"] not in allowed:
+                code = wrong_state(row["status"]) if callable(wrong_state) else wrong_state
                 raise SubscriptionError(
-                    wrong_state, f"Subscription is {row['status']}; allowed from: {', '.join(allowed)}.", 409
+                    code, f"Subscription is {row['status']}; allowed from: {', '.join(allowed)}.", 409
                 )
             apply(cur, row)
     recompute_subscribed(row["user_id"])
@@ -489,7 +490,11 @@ def confirm_payment(subscription_id: int, actor) -> dict:
         )
         _insert_event(cur, row["id"], "payment_confirmed", actor)
 
-    return _transition(subscription_id, ("pending_payment",), apply, wrong_state="ALREADY_CONFIRMED")
+    # A cancelled subscription was never paid, so only active/frozen ones read as "already confirmed".
+    return _transition(
+        subscription_id, ("pending_payment",), apply,
+        wrong_state=lambda status: "INVALID_STATE" if status == "cancelled" else "ALREADY_CONFIRMED",
+    )
 
 
 def cancel(subscription_id: int, reason, actor) -> dict:

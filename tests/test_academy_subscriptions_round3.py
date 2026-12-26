@@ -275,3 +275,13 @@ def test_phone_change_rejects_garbage_and_unknown_client(client):
     assert client.patch("/api/boxing/clients/77010000703", json={"parent_name": "x", "actor": _ACTOR},
                         headers=_HDR).status_code == 404
     assert client.patch(url, json={"actor": _ACTOR}, headers=_HDR).status_code == 422
+
+
+def test_confirm_payment_on_cancelled_is_invalid_state_not_already_confirmed(client, today):
+    """A cancelled subscription was never paid: a stale "confirm" must not read as "already confirmed"."""
+    group_id = _group()
+    r = _create(client, _student(group_id), group_id)
+    sub_id = r.get_json()["data"]["subscription"]["id"]
+    assert client.post(f"/api/football/subscriptions/{sub_id}/cancel", json={"reason": "x"}, headers=_HDR).status_code == 200
+    r = client.post(f"/api/football/subscriptions/{sub_id}/confirm-payment", json={}, headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "INVALID_STATE"
