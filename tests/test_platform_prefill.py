@@ -273,6 +273,6 @@ def test_clear_history_releases_the_offer_mark(monkeypatch):
     from chat import conversation
     released = []
     monkeypatch.setattr(platform_prefill, "release_offer", released.append)
-    monkeypatch.setattr(conversation, "_save_to_db", lambda *a, **k: None)
+    monkeypatch.setattr(conversation, "_save", lambda *a, **k: None)
     conversation.clear_history("chat-x")
     assert released == ["chat-x"]
