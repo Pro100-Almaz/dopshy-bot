@@ -61,7 +61,7 @@ def test_mark_receipt_seen_only_invoiced_bookings(sender):
 
     assert booking_repo.mark_receipt_seen(sender) == [paying]
     assert _col(consent, "receipt_seen_at") is None, "no invoice yet in the consent dialog"
-    assert booking_repo.has_unpaid_booking(sender)
+    assert booking_repo.has_active_booking(sender)
 
     assert _col(paid, "receipt_seen_at") is None and _col(other, "receipt_seen_at") is None
     first = _col(paying, "receipt_seen_at")

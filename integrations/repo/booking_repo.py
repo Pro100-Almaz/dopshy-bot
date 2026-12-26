@@ -231,14 +231,17 @@ def mark_receipt_seen(phone: str) -> list[int]:
             return [r[0] for r in cur.fetchall()]
 
 
-def has_unpaid_booking(phone: str) -> bool:
-    """`phone` has a booking still in the consent/payment stage."""
+def has_active_booking(phone: str) -> bool:
+    """`phone` has a booking still in the consent/payment stage, or a paid
+    (confirmed) one that is not over yet: the usual screenshot sent after an
+    ApiPay payment is not a "file from a number with no booking"."""
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT 1 FROM bookings
                  WHERE phone = ANY(%s)
-                   AND state IN ('awaiting_consent', 'awaiting_payment')
+                   AND (state IN ('awaiting_consent', 'awaiting_payment')
+                        OR (state = 'confirmed' AND date >= CURRENT_DATE - INTERVAL '1 day'))
                    AND NOT is_test
                  LIMIT 1
             """, (_receipt_phone_keys(phone),))

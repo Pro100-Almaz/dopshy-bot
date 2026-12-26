@@ -276,7 +276,8 @@ def _word_re(words: list[str]) -> re.Pattern:
 # "не" ("не знаю") or "другой" ("другой день") just re-asks the question.
 _NO_PHRASES = ("не соглас", "келіспей", "келиспей")
 # "Another number" — only meaningful as an answer to "same number as last time?".
-_OTHER_NUMBER_PHRASES = ("басқа нөмір", "баска номер", "басқа", "другой номер", "другой")
+# Stems: «другой / другом / другого / другую», «басқа / баска».
+_OTHER_NUMBER_PHRASES = ("басқа", "баска", "друг")
 _NO_RE = _word_re(["жоқ", "жок", "нет", "no", "отмена", "отменить", "бас тартамын"])
 _YES_RE = _word_re(["келісемін", "келисемин", "келісем", "согласен", "согласна",
                     "согласны", "иә", "ия", "иа", "да", "yes", "ok", "ок",

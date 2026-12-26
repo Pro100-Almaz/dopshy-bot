@@ -6,7 +6,6 @@ test on any non-local connection attempt.
 
 import threading
 
-import pytest
 
 from handlers import message_handler
 from integrations import sweeper
@@ -28,14 +27,26 @@ def _pdf(text=None):
 # Item 5
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a client whose booking ApiPay already confirmed "
-                                       "sends the usual payment screenshot → 'без неоплаченной брони' "
-                                       "admin alert; ТЗ: signal only when the payment is NOT confirmed")
 def test_receipt_after_apipay_confirmed_does_not_alert(bot, alerts):  # noqa: F811
     _booking("2027-11-01", state="confirmed")
     _pdf()
     assert bot["out"] == []
     assert alerts == []
+
+
+def test_receipt_day_after_paid_booking_does_not_alert_but_older_does(bot, alerts):  # noqa: F811
+    """Paid booking yesterday (late game, screenshot after midnight) → silent;
+    a paid booking long over → the no-booking signal (once)."""
+    from datetime import date, timedelta
+    old = _booking((date.today() - timedelta(days=10)).isoformat(), state="confirmed")
+    _pdf()
+    assert len(alerts) == 1
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM receipt_no_booking_alerts")
+            cur.execute("UPDATE bookings SET date = CURRENT_DATE - 1 WHERE id = %s", (old,))
+    _pdf()
+    assert len(alerts) == 1
 
 
 def test_concurrent_no_booking_files_alert_once(bot, alerts):  # noqa: F811
@@ -88,15 +99,13 @@ def test_payment_after_alert_claim_window_never_realerts(bot, alerts):  # noqa: 
         with conn.cursor() as cur:
             cur.execute("UPDATE bookings SET state = 'confirmed' WHERE id = %s", (bid,))
     _pdf()
-    assert len(alerts) == 2, "after payment a file is treated as 'no unpaid booking' (see defect above)"
+    assert len(alerts) == 1, "a file after payment (booking not over) alerts nobody"
 
 
 # ---------------------------------------------------------------------------
 # Item 6
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: 'да, но Kaspi на другом номере' (echoing the question's own "
-                                       "wording) reads as yes → the WhatsApp number is checked/billed")
 def test_yes_but_kaspi_on_other_number_is_not_billed(bot, apipay, monkeypatch):  # noqa: F811
     _confirm(monkeypatch, "2027-11-04")
     _tap("✅ Согласен")

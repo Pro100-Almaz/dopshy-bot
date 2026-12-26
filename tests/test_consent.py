@@ -51,6 +51,8 @@ def test_parse_answer(text, expected):
 @pytest.mark.no_db
 @pytest.mark.parametrize("text,expected", [
     ("✅ Иә", "yes"), ("❌ Басқа нөмір", "no"), ("другой", "no"), ("басқа", "no"),
+    ("Да, но Kaspi на другом номере", "no"), ("да, у меня другого номера", "no"),
+    ("Иә, бірақ Kaspi басқа нөмірде", "no"),
 ])
 def test_parse_same_number_answer(text, expected):
     assert consent_flow.parse_answer(text, same_number=True) == expected

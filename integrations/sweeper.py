@@ -70,8 +70,9 @@ def note_receipt_file(phone: str) -> None:
     """A photo/PDF (possibly a receipt) came from `phone` and was not answered.
 
     Invoiced, unpaid booking → stamped; alert_unpaid_receipts alerts the admin
-    if ApiPay does not confirm within ~3 min. No unpaid booking at all (none,
-    or its link booking already expired/cancelled) → nothing can confirm it,
+    if ApiPay does not confirm within ~3 min. A paid booking not over yet →
+    nothing (the usual post-payment screenshot). No booking at all (none, or
+    its link booking already expired/cancelled) → nothing can confirm it,
     so the admin is alerted now, once per number per day. A booking still in
     the consent dialog → nothing: no invoice exists yet.
     """
@@ -79,13 +80,17 @@ def note_receipt_file(phone: str) -> None:
     from integrations.consent_flow import display_phone
     from integrations.repo import booking_repo
 
-    if booking_repo.mark_receipt_seen(phone) or booking_repo.has_unpaid_booking(phone):
+    if booking_repo.mark_receipt_seen(phone) or booking_repo.has_active_booking(phone):
         return
     if not booking_repo.claim_no_booking_receipt_alert(phone):
         return
-    delivered = client_notify.alert_admin(
-        "клиент без неоплаченной брони прислал файл (возможно чек)",
-        display_phone(phone), "неоплаченной брони нет",
-        action="Проверьте файл: возможно, оплата по истёкшей или отменённой брони.")
+    try:
+        delivered = client_notify.alert_admin(
+            "клиент без неоплаченной брони прислал файл (возможно чек)",
+            display_phone(phone), "неоплаченной брони нет",
+            action="Проверьте файл: возможно, оплата по истёкшей или отменённой брони.")
+    except Exception:
+        delivered = "failed"
+        logger.exception("[RECEIPT] no-booking alert for %s raised", phone)
     if delivered == "failed":
         booking_repo.release_no_booking_receipt_alert(phone)
