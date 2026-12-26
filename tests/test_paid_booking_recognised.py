@@ -62,24 +62,6 @@ def test_real_booking_requests_still_enter_the_flow(monkeypatch, text, intent, e
     assert any(c[0] == "flow" for c in _run(monkeypatch, text, intent, extracted, own, draft))
 
 
-def _receipt(monkeypatch, own):
-    sent = []
-    monkeypatch.setattr(mh.booking_repo, "get_awaiting_payment_booking", lambda p: None)
-    monkeypatch.setattr(mh.booking_repo, "get_user_upcoming_bookings", lambda p: own)
-    monkeypatch.setattr(mh, "send_text_message", lambda c, to, t: sent.append(t))
-    mh._handle_payment_receipt(object(), "+77001112233")
-    return sent[0]
-
-
-def test_receipt_after_auto_confirmation(monkeypatch):
-    reply = _receipt(monkeypatch, [PAID])
-    assert "22.12 22:30–00:00" in reply and "нет активной брони" not in reply
-
-
-def test_receipt_without_any_booking(monkeypatch):
-    assert "нет активной брони" in _receipt(monkeypatch, [])
-
-
 def test_router_and_llm_know_the_clients_bookings(monkeypatch):
     seen = {}
     _setup(monkeypatch, "x")

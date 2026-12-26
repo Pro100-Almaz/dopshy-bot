@@ -4,7 +4,6 @@ Core message processing pipeline:
 """
 import logging
 import re
-import threading
 from datetime import timedelta
 
 import requests
@@ -16,7 +15,7 @@ from chat.greetings import is_bare_greeting, strip_leading_greeting
 from chat.system_prompts.sp_1 import INTENT_PROMPT
 from chat.llm import get_ai_response, route_incoming_message, route_trial_message, transcribe_audio
 from handlers.extractor import extract_booking_details
-from handlers.payment.pricing import process_field_prices, fmt_price
+from handlers.payment.pricing import process_field_prices
 from handlers.sessions.base_session import BasePromptBuilder
 from handlers.sessions.trial_session import handle_trial_turn
 from handlers.llm_trial_flow import _STALL_LIMIT, LlmTrialFlowHandler, is_draft_abandoned
@@ -29,7 +28,7 @@ from integrations.repo.academy_repo import get_existing_trial_draft
 from integrations.repo.bot_pause_repo import is_bot_paused, set_bot_paused
 from integrations.repo.existing_client_repo import is_existing_academy_client
 from integrations.repo.postgres import cancel_booking_trial
-from integrations.sheets.booking_sheets import upsert_booking_row, refresh_all_bookings, refresh_week_sheet
+from integrations.sheets.booking_sheets import refresh_all_bookings, refresh_week_sheet
 from integrations.sheets.trial_sheets import refresh_all_trials
 from rag.retriever import intent_context, retrieve_context
 from handlers.whatsapp_client import send_text_message as _send_text_message, mark_as_read, download_media
@@ -40,7 +39,7 @@ from handlers.edit_trial import (
     handle_cancel_trial_request,
     handle_trial_status_request,
 )
-from integrations import booking_service, payment_validation, booking, trial
+from integrations import booking, trial
 from handlers import booking_buttons
 from integrations import platform_prefill
 from utils import display_end_time, now_almaty, parse_relative_weekdays, parse_weekdays, today_almaty
@@ -184,48 +183,6 @@ def _is_about_paid_booking(intent: str, extracted: dict, draft: dict | None,
         for b in own
     )
 
-
-# Distinct user-facing messages per payment_validation rejection code.
-# Format placeholders {paid} and {required} are filled in for the "amount" code.
-_PAYMENT_REJECT_MESSAGES: dict[str, tuple[str, str]] = {
-    "unreadable": (
-        "❌ Не удалось распознать чек.\n"
-        "Отправьте, пожалуйста, официальный PDF-чек из приложения Kaspi или Halyk "
-        "(не скриншот и не фото).",
-        "❌ Чекті тану мүмкін болмады.\n"
-        "Kaspi немесе Halyk қосымшасынан ресми PDF-чекті жіберіңіз "
-        "(скриншот немесе фото емес).",
-    ),
-    "recipient": (
-        "❌ Платёж отправлен не на счёт «Допши».\n"
-        "Проверьте, что получатель — это БИН/телефон из инструкции к оплате, "
-        "и отправьте новый чек.",
-        "❌ Төлем «Допши» шотына түспеген.\n"
-        "Алушы — төлем нұсқаулығындағы БСН/телефон екеніне көз жеткізіп, "
-        "жаңа чек жіберіңіз.",
-    ),
-    "amount": (
-        "❌ Сумма в чеке меньше необходимой предоплаты ({paid}₸ < {required}₸).\n"
-        "Доплатите разницу и отправьте новый чек, либо чек на полную сумму.",
-        "❌ Чектегі сома қажетті алдын ала төлемнен кем ({paid}₸ < {required}₸).\n"
-        "Айырмашылықты төлеп жаңа чек жіберіңіз немесе толық сомаға чек жіберіңіз.",
-    ),
-    "date": (
-        "❌ Чек устарел или дата некорректна.\n"
-        "Отправьте свежий чек (не старше 24 часов).",
-        "❌ Чек ескірген немесе күні дұрыс емес.\n"
-        "Жаңа чек жіберіңіз (24 сағаттан аспаған).",
-    ),
-}
-
-_PAYMENT_REJECT_FOOTER_RU = (
-    "Вы можете отправить корректный чек ещё раз, пока бронь не истекла. "
-    "Если нужна помощь — свяжитесь с администратором."
-)
-_PAYMENT_REJECT_FOOTER_KK = (
-    "Бронь мерзімі біткенше дұрыс чекті қайта жіберуге болады. "
-    "Қажет болса — әкімшімен хабарласыңыз."
-)
 
 _CANCEL_STATUS = (
     """По вашему номеру не найдено записей.
@@ -619,23 +576,6 @@ def _dispatch_in_trial_signup(
     # the signup answers they carry («8 жаста, бағасы қанша?») are saved first.
     # Answers that leave no class to pick come back as the admin handover.
     return LlmTrialFlowHandler().absorb(chat_id, sender_id, bot_name, user_text, history, lang)
-
-
-def _format_payment_reject_message(
-        code: str, parsed: dict, booking: dict
-) -> str:
-    """Build the bilingual user message for a rejected payment receipt."""
-    ru, kk = _PAYMENT_REJECT_MESSAGES.get(code, _PAYMENT_REJECT_MESSAGES["unreadable"])
-    if code == "amount":
-        paid = int(parsed.get("amount") or 0)
-        required = int(float(booking.get("price_total") or 0) * config.PAYMENT_MIN_FRACTION)
-        ru = ru.format(paid=paid, required=required)
-        kk = kk.format(paid=paid, required=required)
-    return (
-        f"{ru}\n\n{_PAYMENT_REJECT_FOOTER_RU}\n\n"
-        f"— — —\n\n"
-        f"{kk}\n\n{_PAYMENT_REJECT_FOOTER_KK}"
-    )
 
 
 def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
@@ -1334,140 +1274,3 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                 )
         except Exception:
             pass
-
-
-def _refresh_booking_sheet(booking: dict, state: str) -> None:
-    """Push a booking's current state to the flat Bookings sheet (background)."""
-    row = {
-        "id": booking["id"],
-        "field": booking["field"],
-        "date": booking["date"],
-        "time_start": booking["time_start"],
-        "time_end": booking["time_end"],
-        "customer_name": booking.get("customer_name", ""),
-        "players": booking.get("players"),
-        "state": state,
-        "notes": "",
-    }
-
-    def _run():
-        try:
-            upsert_booking_row(row)
-        except Exception as exc:
-            logger.error("[PAYMENT] Sheet update failed for booking id=%s: %s", booking["id"], exc)
-
-    threading.Thread(target=_run, daemon=True).start()
-
-
-def _already_confirmed_reply(phone: str) -> str | None:
-    """Reply to a receipt whose booking is already confirmed, or None if there is none."""
-    paid = [b for b in booking_repo.get_user_upcoming_bookings(phone) if b["state"] == "confirmed"]
-    if not paid:
-        return None
-    return (
-        "✅ Спасибо! Ваша бронь уже подтверждена.\n"
-        f"{booking.format_user_booking_context(paid, 'ru')}\n\n— — —\n\n"
-        "✅ Рахмет! Броніңіз расталған.\n"
-        f"{booking.format_user_booking_context(paid, 'kk')}"
-    )
-
-
-def _handle_payment_receipt(channel: OutboundChannel, sender_phone: str,
-                            media: WhatsAppMedia | None = None) -> None:
-    """
-    Called when a user sends a document (assumed to be a payment receipt).
-    Finds their most recent awaiting_payment booking, confirms it via the
-    service layer, and refreshes Google Sheets in the background.
-    """
-    booking = booking_repo.get_awaiting_payment_booking(sender_phone)
-
-    if not booking:
-        # ApiPay usually confirms the payment before the client sends the PDF.
-        paid_reply = _already_confirmed_reply(sender_phone)
-        if paid_reply:
-            logger.info("[PAYMENT] Document from %s — booking already confirmed", sender_phone)
-            send_text_message(channel, sender_phone, paid_reply)
-            return
-        logger.info("[PAYMENT] Document from %s — no awaiting_payment booking found", sender_phone)
-        send_text_message(
-            channel,
-            sender_phone,
-            "У вас нет активной брони. Если это ошибка, свяжитесь с администратором."
-            "\n\nСізде белсенді бронь табылмады. Егер бұл қателік болса администратормен хабарласыңыз.",
-        )
-        return
-
-    # TRANSITIVE BOOKING: use combined price of both bookings for payment validation
-    combined_price = booking_repo.get_transitive_total_price(booking["id"])
-    if combined_price is not None:
-        booking["price_total"] = combined_price
-
-    # Download the receipt PDF and validate it before confirming.
-    pdf = download_media(channel, media) if media else None
-    if not pdf:
-        logger.warning("[PAYMENT] Could not download media for booking id=%d", booking["id"])
-        send_text_message(
-            channel, sender_phone,
-            "Не удалось загрузить чек. Пожалуйста, отправьте PDF-чек ещё раз.\n"
-            "Чекті жүктеу мүмкін болмады. PDF-чекті қайта жіберіңіз.",
-        )
-        return
-
-    result = payment_validation.validate_receipt(booking, pdf)
-
-    if not result["ok"]:
-        booking_service.reject_payment(booking["id"], result["reason"], result["parsed"])
-        logger.info("[PAYMENT] Booking id=%d receipt rejected: %s", booking["id"], result["code"])
-        send_text_message(
-            channel, sender_phone,
-            _format_payment_reject_message(result["code"], result["parsed"], booking),
-        )
-        return
-
-    res = booking_service.submit_payment_proof(
-        booking["id"], parsed=result["parsed"], proof_media_id=media.id
-    )
-    if not res["ok"]:
-        msg = ("Этот чек уже был использован. Свяжитесь с администратором.\n"
-               "Бұл чек бұрын қолданылған. Әкімшімен хабарласыңыз."
-               if res["code"] == "PAYMENT_DUPLICATE"
-               else "Не удалось подтвердить оплату. Свяжитесь с администратором.\n"
-                    "Төлемді растау мүмкін болмады. Әкімшімен хабарласыңыз.")
-        logger.error("[PAYMENT] submit_payment_proof failed for id=%d: %s", booking["id"], res)
-        send_text_message(channel, sender_phone, msg)
-        return
-
-    logger.info("[PAYMENT] Booking id=%d confirmed for phone=%s", booking["id"], sender_phone)
-
-    _refresh_booking_sheet(booking, "confirmed")
-
-    booking_date = booking["date"]
-    ts = str(booking["time_start"])[:5]
-    te = display_end_time(booking["time_end"])  # show an end-of-day 23:59 as 00:00
-    price_line = fmt_price(booking["price_total"]) if booking.get("price_total") else ""
-
-    paid = float(result["parsed"].get("amount") or 0)
-    total = float(booking.get("price_total") or 0)
-    remainder = max(0, total - paid)
-    remainder_ru = f"\n💳 Остаток к оплате: {fmt_price(remainder)} — при желании можно оплатить заранее." if remainder > 0 else ""
-    remainder_kk = f"\n💳 Төлем қалдығы: {fmt_price(remainder)} — қаласаңыз алдын ала төлей аласыз." if remainder > 0 else ""
-
-    send_text_message(
-        channel,
-        sender_phone,
-        f"✅ Оплата получена! Бронь подтверждена.\n\n"
-        f"📅 {booking_date}\n"
-        f"⏰ {ts}–{te}\n"
-        f"⚽ {booking['format']}\n"
-        f"💰 {price_line}"
-        f"{remainder_ru}\n\n"
-        f"Ждём вас! 🙌\n\n"
-        f"— — —\n"
-        f"✅ Төлем қабылданды! Брондау расталды.\n\n"
-        f"📅 {booking_date}\n"
-        f"⏰ {ts}–{te}\n"
-        f"⚽ {booking['format']}\n"
-        f"💰 {price_line}"
-        f"{remainder_kk}\n\n"
-        f"Сізді күтеміз! 🙌",
-    )

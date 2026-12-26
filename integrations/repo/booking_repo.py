@@ -202,22 +202,6 @@ def get_user_editable_bookings(phone: str) -> list[dict]:
             return [dict(r) for r in cur.fetchall()]
 
 
-def get_awaiting_payment_booking(phone: str) -> dict | None:
-    """Return the most recent awaiting_payment booking for this phone."""
-    with _conn() as conn:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("""
-                SELECT id, date, time_start, time_end, field, format, players,
-                       customer_name, state, sheet_row, client_token, price_total
-                FROM bookings
-                WHERE phone = ANY(%s) AND state = 'awaiting_payment'
-                ORDER BY created_at DESC
-                LIMIT 1
-            """, (phone_variants(phone),))
-            row = cur.fetchone()
-            return dict(row) if row else None
-
-
 def _receipt_phone_keys(phone: str) -> list[str]:
     """WhatsApp spellings of the sender plus the 8… form a website/manager row may have."""
     keys = phone_variants(phone)
@@ -575,19 +559,3 @@ def has_awaiting_payments(phone: str) -> bool:
             """, (phone_variants(phone),))
 
             return cur.rowcount > 0
-
-
-# TRANSITIVE BOOKING: sum price_total across all bookings in the same group_transition
-def get_transitive_total_price(booking_id: int) -> float | None:
-    """For transitive bookings, sum price_total of all bookings in the same group_transition.
-    Returns None if the booking has no group_transition (not a transitive pair)."""
-    with _conn() as conn:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("""
-                SELECT SUM(b2.price_total) AS total_price
-                FROM bookings b1
-                JOIN bookings b2 ON b2.group_transition = b1.group_transition
-                WHERE b1.id = %s AND b1.group_transition IS NOT NULL
-            """, (booking_id,))
-            row = cur.fetchone()
-            return float(row["total_price"]) if row and row["total_price"] else None

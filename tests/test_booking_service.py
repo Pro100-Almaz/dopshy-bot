@@ -137,33 +137,13 @@ def test_request_payment_idempotent():
     assert _state(bid) == "awaiting_payment"
 
 
-def test_submit_payment_proof_confirms():
-    token = _token()
-    bid = _ready_draft(token)
-    booking_service.request_payment(bid, token)
-    res = booking_service.submit_payment_proof(bid, proof_media_id="media123")
-    assert res["ok"]
-    assert _state(bid) == "confirmed"
-    assert "payment_received" in _events(bid)
-    with _conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT proof_media_id FROM payments WHERE booking_id = %s", (bid,))
-            assert cur.fetchone()[0] == "media123"
-
-
-def test_submit_payment_proof_wrong_state():
-    token = _token()
-    bid = svc.create_draft("dopsy_bot", phone="7700", chat_id="chat_test", client_token=token)["data"]["booking_id"]
-    res = booking_service.submit_payment_proof(bid)
-    assert not res["ok"]
-    assert res["code"] == "BOOKING_WRONG_STATE"
-
-
 def test_cancel_releases_slot():
     t1 = _token()
     b1 = _ready_draft(t1, field=1, ts="18:00", te="19:00")
     booking_service.request_payment(b1, t1)
-    booking_service.submit_payment_proof(b1)
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE bookings SET state = 'confirmed' WHERE id = %s", (b1,))
     assert _state(b1) == "confirmed"
 
     # Same slot is blocked while b1 confirmed.
@@ -341,26 +321,6 @@ def _age_row(booking_id, *, reserved_until=None, created_at=None):
             if created_at is not None:
                 cur.execute("UPDATE bookings SET created_at = %s WHERE id = %s",
                             (created_at, booking_id))
-
-
-def test_reject_payment_allows_retry():
-    """Rejected receipt must not flip state to failed — the user should be able to
-    resubmit a valid receipt within the TTL window."""
-    token = _token()
-    bid = _ready_draft(token)
-    booking_service.request_payment(bid, token)
-    assert _state(bid) == "awaiting_payment"
-
-    booking_service.reject_payment(bid, "amount too low",
-                       parsed={"bank": "kaspi", "amount": 1000, "ref": None})
-    assert _state(bid) == "awaiting_payment", "rejected receipt must not change state"
-    assert "payment_rejected" in _events(bid)
-
-    # User resubmits a valid receipt → confirms normally.
-    ok = booking_service.submit_payment_proof(bid, parsed={"bank": "kaspi", "amount": 35000,
-                                                "ref": "GOOD-REF-1", "date": None})
-    assert ok["ok"]
-    assert _state(bid) == "confirmed"
 
 
 def test_cancel_clears_linked_session():

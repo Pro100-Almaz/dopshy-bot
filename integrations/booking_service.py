@@ -24,7 +24,6 @@ from decimal import Decimal, InvalidOperation
 from datetime import datetime, time, timedelta
 
 from utils import is_past_booking_time, normalize_end_time, round_time_to_half_hour
-from zoneinfo import ZoneInfo
 
 import psycopg2
 import psycopg2.errors
@@ -318,116 +317,11 @@ def request_payment(booking_id: int, client_token: str,
                 **hook_data})
 
 
-def submit_payment_proof(booking_id: int, parsed: dict | None = None,
-                         proof_media_id: str | None = None) -> dict:
-    """Record a validated payment receipt and confirm the booking.
-
-    `parsed` is the receipt_parser output (bank, amount, ref, date). The receipt
-    number is stored with a UNIQUE index → reused receipts return PAYMENT_DUPLICATE.
-    """
-    parsed = parsed or {}
-    if not parsed.get("ref"):
-        logger.warning("[BOOKING_SERVICE] refusing payment without receipt ref for booking %d",
-                       booking_id)
-        return _err("PAYMENT_NO_REF", "Не удалось распознать номер чека.")
-    receipt_dt = None
-    if parsed.get("date"):
-        receipt_dt = parsed["date"].replace(tzinfo=ZoneInfo(config.BOOKING_TIMEZONE))
-    try:
-        with _conn() as conn:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(
-                    "SELECT id, state FROM bookings WHERE id = %s FOR UPDATE", (booking_id,)
-                )
-                row = cur.fetchone()
-                if not row:
-                    return _err("NOT_FOUND", "Бронь не найдена.")
-                if row["state"] == "confirmed":
-                    return _ok({"booking_id": booking_id}, message="Бронь уже подтверждена.")
-                if row["state"] != "awaiting_payment":
-                    return _err("BOOKING_WRONG_STATE", "Эта бронь не ожидает оплаты.")
-
-                cur.execute(
-                    "INSERT INTO payments (booking_id, method, proof_media_id, bank, amount, "
-                    "  transaction_ref, receipt_date, status, verified_at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, 'accepted', NOW())",
-                    (booking_id, "bank_transfer", proof_media_id, parsed.get("bank"),
-                     parsed.get("amount"), parsed.get("ref"), receipt_dt),
-                )
-                cur.execute(
-                    "UPDATE bookings SET state = 'confirmed', updated_at = NOW() "
-                    "WHERE id = %s OR group_transition = (SELECT group_transition FROM bookings WHERE id = %s)",
-                    (booking_id, booking_id,),
-                )
-                _record_event(cur, booking_id, "payment_received", "whatsapp",
-                              note=parsed.get("ref"))
-                _record_history(cur, booking_id, "chatbot:Бот", key="payment_bot",
-                                amount=parsed.get("amount") or 0)
-                _record_status_change(cur, booking_id, row["state"],
-                                      "confirmed", "chatbot:Бот")
-    except psycopg2.errors.UniqueViolation:
-        logger.warning("[BOOKING_SERVICE] duplicate receipt ref=%s for booking %d",
-                       parsed.get("ref"), booking_id)
-        return _err("PAYMENT_DUPLICATE", "Этот чек уже был использован.")
-
-    # Paid by receipt — so retire any ApiPay invoice still standing for this
-    # booking. Both payment paths stay available (ApiPay push and Kaspi link +
-    # receipt), and without this the client could settle by receipt and then
-    # also confirm the Kaspi push, paying twice for one slot. Runs after the
-    # commit: cancellation reads the booking back. Never raises — the payment
-    # is already accepted.
-    try:
-        from integrations import apipay_service
-        apipay_service.cancel_invoices_for_bookings(
-            [booking_id], reason="paid_by_receipt")
-    except Exception:
-        logger.exception("[BOOKING_SERVICE] Не удалось снять счёт ApiPay для брони %d",
-                         booking_id)
-
-    return _ok({"booking_id": booking_id})
-
-
 def get_payments() -> list[dict]:
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 "SELECT * FROM payments WHERE status = 'accepted'",
-            )
-            return [dict(r) for r in cur.fetchall()]
-
-
-def reject_payment(booking_id: int, reason: str, parsed: dict | None = None) -> dict:
-    """Log a rejected receipt attempt without changing booking state.
-
-    The booking stays AWAITING_PAYMENT so the user can resubmit a valid receipt
-    within the reservation TTL. Reaching FAILED is reserved for manager action
-    or repeated abuse (not a single honest mistake)."""
-    parsed = parsed or {}
-    with _conn() as conn:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(
-                "SELECT id, state FROM bookings WHERE id = %s FOR UPDATE", (booking_id,)
-            )
-            row = cur.fetchone()
-            if not row:
-                return _err("NOT_FOUND", "Бронь не найдена.")
-            cur.execute(
-                "INSERT INTO payments (booking_id, bank, amount, status, reject_reason, created_at) "
-                "VALUES (%s, %s, %s, 'rejected', %s, NOW())",
-                (booking_id, parsed.get("bank"), parsed.get("amount"), reason),
-            )
-            _record_event(cur, booking_id, "payment_rejected", "whatsapp", note=reason)
-            _record_history(cur, booking_id, "chatbot:Бот", key="payment_rejected",
-                            reject_reason=reason or "")
-    return _ok({"booking_id": booking_id})
-
-
-def get_payment_recipients() -> list[dict]:
-    """Active acceptable payment recipients (for receipt validation)."""
-    with _conn() as conn:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(
-                "SELECT bank, bin, name, phone FROM payment_recipients WHERE active = TRUE"
             )
             return [dict(r) for r in cur.fetchall()]
 

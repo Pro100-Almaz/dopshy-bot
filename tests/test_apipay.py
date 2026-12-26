@@ -1306,52 +1306,6 @@ def test_refund_reaches_the_client_though_no_booking_moves(client, hook_client,
     assert "20 000₸" in sent[0][2]
 
 
-def test_receipt_payment_retires_the_apipay_invoice(apipay_on, monkeypatch):
-    """Both payment paths stay open, so exactly one of them must win.
-
-    A client told to pay by link (ApiPay was down at booking time) can still
-    receive the Kaspi push once the outbox retries. Confirming by receipt must
-    take the invoice off the table, or they can pay for the same slot twice.
-    """
-    from integrations import apipay_service, booking_service
-
-    bid, token = _draft(date="2027-07-04")
-    res = booking_service.request_payment(bid, token, on_reserved=_bot_hook())
-    invoice = apipay_service.send_invoice(res["data"]["invoice"])
-
-    proof = booking_service.submit_payment_proof(
-        bid, parsed={"bank": "kaspi", "amount": 10000, "ref": "QR-777",
-                     "date": __import__("datetime").datetime(2027, 6, 30)},
-        proof_media_id="media-1")
-
-    assert proof["ok"]
-    assert _states([bid]) == {bid: "confirmed"}
-    assert apipay_on["cancelled"] == [invoice["id"]], "the Kaspi push must be withdrawn"
-    assert _invoice_row(invoice["external_order_id"])["status"] == "cancelled"
-
-
-def test_queued_invoice_is_retired_when_the_receipt_arrives_first(apipay_on,
-                                                                  monkeypatch):
-    """Same, for an invoice still sitting in the outbox — never send it later."""
-    from integrations import booking_service
-
-    _apipay_outage(apipay_on, monkeypatch)
-    bid, token = _draft(date="2027-07-05")
-    res = booking_service.request_payment(bid, token, on_reserved=_bot_hook())
-    eoid = res["data"]["invoice"]["external_order_id"]
-
-    booking_service.submit_payment_proof(
-        bid, parsed={"bank": "kaspi", "amount": 10000, "ref": "QR-778",
-                     "date": __import__("datetime").datetime(2027, 6, 30)},
-        proof_media_id="media-2")
-
-    assert _invoice_row(eoid)["status"] == "cancelled"
-    _age_outbox(eoid)
-    from integrations import apipay_service
-    assert apipay_service.sweep_pending_sends() == 0
-    assert apipay_on["created"] == [], "a cancelled row must never be sent"
-
-
 # ---------------------------------------------------------------------------
 # The other direction: the push must not outrun the fallback the client was given
 # ---------------------------------------------------------------------------
