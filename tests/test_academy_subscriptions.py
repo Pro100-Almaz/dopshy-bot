@@ -546,3 +546,56 @@ def test_students_list_new_fields_and_archived_filter(client, today):
     assert archived[archived_id]["parent_name"] == "Мама"
     assert archived[archived_id]["child_birth_date"] == "2018-05-01"
     assert archived[archived_id]["archived_at"]
+
+
+# ---------------------------------------------------------------- B4 trial -> student
+
+
+def _trial(group_id: int, phone: str, name: str) -> int:
+    return _sql(
+        "INSERT INTO academy_trials (group_id, phone, child_name, subscribed) VALUES (%s, %s, %s, FALSE) RETURNING id",
+        (group_id, phone, name),
+    )[0]
+
+
+def test_trial_to_student_finds_or_creates_without_subscribing(client):
+    group_id = _group()
+    trial_id = _trial(group_id, "+77010000009", "SUBT trial kid")
+
+    r = client.post(f"/api/football/trials/{trial_id}/student", json={"actor": _ACTOR}, headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    student_id = r.get_json()["data"]["student_id"]
+    assert _sql("SELECT assigned_group_id, subscribed, child_name FROM academy_users WHERE id = %s",
+                (student_id,)) == (group_id, False, "SUBT trial kid")
+    assert _sql("SELECT subscribed FROM academy_trials WHERE id = %s", (trial_id,)) == (False,)
+
+    # Calling again finds the same student instead of creating a second one.
+    again = client.post(f"/api/football/trials/{trial_id}/student", json={}, headers=_HDR)
+    assert again.get_json()["data"]["student_id"] == student_id
+
+    # An existing subscribed student is found by phone and keeps its flag.
+    existing = _student(group_id, phone="77010000010", name="SUBT existing")
+    _sql("UPDATE academy_users SET subscribed = TRUE WHERE id = %s", (existing,))
+    other_trial = _trial(group_id, "+77010000010", "SUBT other spelling")
+    r = client.post(f"/api/football/trials/{other_trial}/student", json={}, headers=_HDR)
+    assert r.get_json()["data"]["student_id"] == existing
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (existing,)) == (True,)
+
+    assert client.post(f"/api/boxing/trials/{trial_id}/student", json={}, headers=_HDR).status_code == 404
+    assert client.post("/api/football/trials/999999999/student", json={}, headers=_HDR).status_code == 404
+
+
+def test_legacy_trial_subscribed_still_creates_and_flags_student():
+    from integrations.repo import academy_repo
+
+    group_id = _group()
+    lonely = _trial(group_id, "+77010000011", "SUBT lonely")
+    academy_repo.update_trial_subscribed(lonely, False)  # unsubscribe never creates a student
+    assert _sql("SELECT COUNT(*) FROM academy_users WHERE child_name = 'SUBT lonely'") == (0,)
+
+    academy_repo.update_trial_subscribed(lonely, True)
+    assert _sql("SELECT subscribed, assigned_group_id, total_trials FROM academy_users "
+                "WHERE child_name = 'SUBT lonely'") == (True, group_id, 1)
+    assert _sql("SELECT subscribed FROM academy_trials WHERE id = %s", (lonely,)) == (True,)
+    academy_repo.update_trial_subscribed(lonely, False)
+    assert _sql("SELECT subscribed FROM academy_users WHERE child_name = 'SUBT lonely'") == (False,)

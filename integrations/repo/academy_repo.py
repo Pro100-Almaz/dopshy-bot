@@ -1237,6 +1237,86 @@ def update_trial_attendance_state(trial_id: int, attendance_state: str) -> dict 
     return get_trial_with_user_by_id(trial_id)
 
 
+def _find_or_create_user_for_trial(cur, trial: dict, create: bool = True) -> int | None:
+    """The trial's academy user: same group and phone (preferred) or name.
+
+    With `create`, a missing user is inserted unsubscribed, counting the
+    child's trials in that group. Returns the user id, or None.
+    """
+    cur.execute(
+        """
+        SELECT au.id
+        FROM academy_users au
+        WHERE au.assigned_group_id = %s
+          -- Never match across the sandbox boundary: the child_name
+          -- predicate below would otherwise let a console trial flip
+          -- `subscribed` on a real student with the same name.
+          AND au.is_test = %s
+          AND (
+              au.parent_phone = ANY(%s)
+              OR lower(au.child_name) = lower(%s)
+          )
+        ORDER BY
+          CASE WHEN au.parent_phone = ANY(%s) THEN 0 ELSE 1 END,
+          au.id
+        LIMIT 1
+        """,
+        (
+            trial["group_id"],
+            bool(trial.get("is_test")),
+            phone_variants(trial["phone"]),
+            trial["child_name"],
+            phone_variants(trial["phone"]),
+        )
+    )
+    row = cur.fetchone()
+    if row or not create:
+        return row["id"] if row else None
+    cur.execute(
+        """
+        INSERT INTO academy_users (
+            child_name,
+            child_birth_year,
+            parent_phone,
+            total_trials,
+            assigned_group_id,
+            subscribed,
+            is_test
+        )
+        SELECT %s, %s, %s, COUNT(*), %s, FALSE, %s
+        FROM academy_trials
+        WHERE group_id = %s
+          AND (
+              phone = ANY(%s)
+              OR lower(child_name) = lower(%s)
+          )
+        RETURNING id
+        """,
+        (
+            trial["child_name"],
+            trial["child_birth_year"],
+            normalize_phone(trial["phone"]) or None,
+            trial["group_id"],
+            # Inherit the sandbox flag from the trial, so a test
+            # conversation never creates a production academy user.
+            bool(trial.get("is_test")),
+            trial["group_id"],
+            phone_variants(trial["phone"]),
+            trial["child_name"],
+        )
+    )
+    return cur.fetchone()["id"]
+
+
+def find_or_create_user_for_trial(trial_id: int) -> int | None:
+    """Find or create the trial's student without touching `subscribed`. None if no trial."""
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM academy_trials WHERE id = %s FOR UPDATE", (trial_id,))
+            trial = cur.fetchone()
+            return _find_or_create_user_for_trial(cur, trial) if trial else None
+
+
 def update_trial_subscribed(trial_id: int, subscribed: bool) -> dict | None:
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -1253,72 +1333,12 @@ def update_trial_subscribed(trial_id: int, subscribed: bool) -> dict | None:
             if not trial:
                 return None
 
-            cur.execute(
-                """
-                UPDATE academy_users
-                SET subscribed = %s,
-                    updated_at = NOW()
-                WHERE id = (
-                    SELECT au.id
-                    FROM academy_users au
-                    WHERE au.assigned_group_id = %s
-                      -- Never match across the sandbox boundary: the child_name
-                      -- predicate below would otherwise let a console trial flip
-                      -- `subscribed` on a real student with the same name.
-                      AND au.is_test = %s
-                      AND (
-                          au.parent_phone = ANY(%s)
-                          OR lower(au.child_name) = lower(%s)
-                      )
-                    ORDER BY
-                      CASE WHEN au.parent_phone = ANY(%s) THEN 0 ELSE 1 END,
-                      au.id
-                    LIMIT 1
-                )
-                """,
-                (
-                    subscribed,
-                    trial["group_id"],
-                    bool(trial.get("is_test")),
-                    phone_variants(trial["phone"]),
-                    trial["child_name"],
-                    phone_variants(trial["phone"]),
-                )
-            )
-            matched_user = cur.rowcount > 0
-
-            if subscribed and not matched_user:
+            # Only a subscribe creates a missing student; an unsubscribe just clears an existing one.
+            user_id = _find_or_create_user_for_trial(cur, trial, create=subscribed)
+            if user_id is not None:
                 cur.execute(
-                    """
-                    INSERT INTO academy_users (
-                        child_name,
-                        child_birth_year,
-                        parent_phone,
-                        total_trials,
-                        assigned_group_id,
-                        subscribed,
-                        is_test
-                    )
-                    SELECT %s, %s, %s, COUNT(*), %s, TRUE, %s
-                    FROM academy_trials
-                    WHERE group_id = %s
-                      AND (
-                          phone = ANY(%s)
-                          OR lower(child_name) = lower(%s)
-                      )
-                    """,
-                    (
-                        trial["child_name"],
-                        trial["child_birth_year"],
-                        normalize_phone(trial["phone"]) or None,
-                        trial["group_id"],
-                        # Inherit the sandbox flag from the trial, so a test
-                        # conversation never creates a production academy user.
-                        bool(trial.get("is_test")),
-                        trial["group_id"],
-                        phone_variants(trial["phone"]),
-                        trial["child_name"],
-                    )
+                    "UPDATE academy_users SET subscribed = %s, updated_at = NOW() WHERE id = %s",
+                    (subscribed, user_id),
                 )
 
             cur.execute(

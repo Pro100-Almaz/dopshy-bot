@@ -10,6 +10,7 @@ from flask import Blueprint, jsonify, request
 
 from blueprints.academy_api import _serialize
 from blueprints.manager_api import _authenticate
+from integrations.repo import academy_repo
 from integrations.repo import academy_subscription_repo as repo
 
 academy_subscription_api = Blueprint("academy_subscription_api", __name__)
@@ -281,3 +282,17 @@ def subscription_action(sport: str, subscription_id: int, action: str):
     if not existing or existing["sport"] != sport:
         return _not_found("Subscription not found.")
     return _repo_call(_ACTIONS[action], subscription_id, _body())
+
+
+# ---------------------------------------------------------------- trial -> student
+
+
+@academy_subscription_api.post("/api/<string:sport>/trials/<int:trial_id>/student")
+def trial_to_student(sport: str, trial_id: int):
+    """Find or create the trial's student for the subscription modal; `subscribed` is untouched."""
+    if err := _bad_sport(sport):
+        return err
+    if not academy_repo.trial_belongs_to_type(trial_id, sport):
+        return _not_found("Trial not found.")
+    student_id = academy_repo.find_or_create_user_for_trial(trial_id)
+    return _ok({"student_id": student_id}) if student_id is not None else _not_found("Trial not found.")
