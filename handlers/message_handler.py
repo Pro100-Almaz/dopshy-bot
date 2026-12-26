@@ -521,19 +521,21 @@ def _send_academy_reply(channel, chat_id: str, sender_id: str, bot_name: str, us
 
     Within GREET_AGAIN_AFTER_HOURS of the last activity a leading greeting is
     stripped, and a reply identical to the last bot message is a loop: small
-    talk gets no reply, anything else outside a signup goes to the admin (the
-    signup flow keeps its own stall logic).
+    talk (hello/thanks/who are you) gets no reply, anything else outside a
+    signup goes to the admin (the signup flow keeps its own stall logic, and a
+    yes/no there is never dropped).
     """
     lang = lang if lang in _LISTENING else "kk"
     if not may_greet:
         reply = strip_leading_greeting(reply) or _LISTENING[lang]
         last_bot = next((m.get("content") for m in reversed(history or []) if m.get("role") == "assistant"), "")
-        if _norm(reply) == _norm(last_bot) and not in_signup:
+        if _norm(reply) == _norm(last_bot):
             if intent in _SILENT_REPEAT_INTENTS:
                 append_message(chat_id, "user", user_text)
                 return
-            logger.info("[LOOP] Same reply twice for %s — handing over", sender_id)
-            reply = _hand_over_to_admin(sender_id, bot_name)
+            if not in_signup:
+                logger.info("[LOOP] Same reply twice for %s — handing over", sender_id)
+                reply = _hand_over_to_admin(sender_id, bot_name)
     append_message(chat_id, "user", user_text)
     append_message(chat_id, "assistant", reply)
     if send_text_message(channel, sender_id, reply) is not None:

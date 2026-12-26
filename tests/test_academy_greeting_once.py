@@ -240,3 +240,14 @@ def test_schedule_question_with_a_weekday_is_answered(academy, monkeypatch):
     monkeypatch.setattr(message_handler.trial, "format_weekday_schedule", lambda classes, lang: "SCHEDULE")
     message_handler.handle_incoming_message(_text("Что в среду?"))
     assert academy["sent"] == ["SCHEDULE"]
+
+
+def test_repeated_thanks_mid_signup_is_silent(academy):
+    academy["draft"] = {"id": 11, "language": "ru", "group_id": None}
+    academy["intent"] = ("thanks", "ru")
+    academy["flow_reply"] = "Хорошо.\n\nУкажите имя того, кто будет заниматься."
+    academy["history"] = [{"role": "assistant", "content": academy["flow_reply"]}]
+    academy["last"] = now_almaty() - timedelta(minutes=5)
+    message_handler.handle_incoming_message(_text("ок"))
+    assert academy["sent"] == []
+    assert academy["paused"] == []
