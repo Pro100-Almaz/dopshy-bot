@@ -116,3 +116,17 @@ def _no_real_whatsapp_templates(monkeypatch):
         raise RuntimeError("real WhatsApp template send attempted in a test")
 
     monkeypatch.setattr(whatsapp_client, "send_template_message", _refuse)
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """No test reaches a real API (WhatsApp/YCloud/ApiPay/platform): every
+    `requests` call fails as if offline. A test that needs a response patches
+    the call itself, which overrides this."""
+    import requests
+
+    def _blocked(*args, **kwargs):
+        raise requests.ConnectionError("network blocked in tests")
+
+    for name in ("request", "get", "post"):
+        monkeypatch.setattr(requests, name, _blocked)
