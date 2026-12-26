@@ -247,17 +247,19 @@ def main() -> int:
     ap.add_argument("--save")
     ap.add_argument("--compare")
     ap.add_argument("--only", help="comma list of suites to run")
+    ap.add_argument("--dump", help="write every transcript here (local only: may hold client text)")
     args = ap.parse_args()
     cases = json.loads(CASES.read_text(encoding="utf-8"))
     only = set(args.only.split(",")) if args.only else None
     want = lambda s: only is None or s in only  # noqa: E731
-    metrics, failed = {}, []
+    metrics, failed, dump = {}, [], {}
     pool = ThreadPoolExecutor(max_workers=6)
 
     if want("greeting_once"):
         res = list(pool.map(greeting_once, cases["greeting_once"]))
         for c, (ok, reason, d) in zip(cases["greeting_once"], res):
             print(f"greeting_once/{c['id']}: {'PASS' if ok else 'FAIL'} {reason}")
+            dump[f"greeting_once/{c['id']}"] = d["log"]
         passed = sum(ok for ok, _, _ in res)
         metrics["greeting_once_pass"] = f"{passed}/{len(res)}"
         if passed != len(res):
@@ -268,6 +270,7 @@ def main() -> int:
         res = list(pool.map(lambda j: regreet(*j), jobs))
         for (c, h), (ok, reason, d) in zip(jobs, res):
             print(f"regreet_24h/{c['id']}@{h}h: {'PASS' if ok else 'FAIL'} {reason}")
+            dump[f"regreet_24h/{c['id']}@{h}h"] = d["log"]
         passed = sum(ok for ok, _, _ in res)
         metrics["regreet_24h_pass"] = f"{passed}/{len(res)}"
         if passed != len(res):
@@ -289,6 +292,7 @@ def main() -> int:
         chats = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
         res = [r for r in evidence(chats) if not r.get("skipped")]
         for r in res:
+            dump[f"evidence/chat{r['chat']}"] = r["log"]
             print(f"evidence/chat{r['chat']}: greetings={r['greetings']} (prod {r['baseline_greetings']}) "
                   f"identical={r['identical']} handovers={r['handovers']} errors={r['errors']}")
         m = {
@@ -311,6 +315,8 @@ def main() -> int:
     for k, v in metrics.items():
         print(f"{k:36} {str(base.get(k, '-')):>10} {str(v):>10}")
     print("FAILED suites: " + (", ".join(failed) if failed else "none"))
+    if args.dump:
+        Path(args.dump).write_text(json.dumps(dump, ensure_ascii=False, indent=1), encoding="utf-8")
     if args.save:
         Path(args.save).write_text(json.dumps(metrics, ensure_ascii=False, indent=1), encoding="utf-8")
     return 1 if failed else 0
