@@ -11,7 +11,7 @@ import psycopg2.extras
 
 from integrations import academy_attachments
 from integrations.repo.postgres import _conn
-from integrations.repo.utils import phone_variants
+from integrations.repo.utils import normalize_phone, phone_variants
 from utils import today_almaty
 
 PAYMENT_METHODS = ("kaspi_terminal", "kaspi_remote", "cash")
@@ -683,6 +683,105 @@ def get_attachment(comment_id: int, sport: str | None = None) -> tuple[bytes, st
         return academy_attachments.load(row["attachment_path"]), row["attachment_mime"], row["attachment_name"]
     except FileNotFoundError:
         return None
+
+
+# ---------------------------------------------------------------- archive / delete
+
+
+def kz_phone_key(phone: str | None) -> str:
+    """Canonical KZ digits: 87011234567 / +7 701 123 45 67 / 7011234567 -> 77011234567."""
+    digits = normalize_phone(phone)
+    if len(digits) == 11 and digits[0] == "8":
+        return "7" + digits[1:]
+    return "7" + digits if len(digits) == 10 else digits
+
+
+def kz_phone_variants(phone: str | None) -> list[str]:
+    """phone_variants plus the local 8-prefix spelling, so 8701... and +7701... match."""
+    key = kz_phone_key(phone)
+    local = ["8" + key[1:]] if len(key) == 11 and key[0] == "7" else []
+    return list(dict.fromkeys([*phone_variants(phone), *phone_variants(key), *local]))
+
+
+def set_archived(student_id: int, archived: bool, actor) -> dict | None:
+    """Archive (keeps the first archived_at) or restore. None if the student is missing."""
+    email, _ = _actor(actor)
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            if archived:
+                cur.execute(
+                    """
+                    UPDATE academy_users
+                    SET archived_at = COALESCE(archived_at, NOW()), archived_by_email = COALESCE(
+                        CASE WHEN archived_at IS NULL THEN %s END, archived_by_email), updated_at = NOW()
+                    WHERE id = %s
+                    RETURNING id AS student_id, archived_at
+                    """,
+                    (email, student_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE academy_users SET archived_at = NULL, archived_by_email = NULL, updated_at = NOW()
+                    WHERE id = %s
+                    RETURNING id AS student_id, archived_at
+                    """,
+                    (student_id,),
+                )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def delete_student(student_id: int, actor_is_admin: bool) -> None:
+    """Delete a student with subscriptions, events and comments (FK cascade) and their files.
+
+    A non-admin is refused (409 STUDENT_HAS_PAYMENTS) when the student has a subscription
+    whose payment was confirmed, or a confirmed academy_payments row matching phone,
+    child name and sport.
+    """
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.parent_phone, u.child_name, g.group_type
+                FROM academy_users u LEFT JOIN academy_groups g ON g.id = u.assigned_group_id
+                WHERE u.id = %s
+                FOR UPDATE OF u
+                """,
+                (student_id,),
+            )
+            student = cur.fetchone()
+            if not student:
+                raise SubscriptionError("NOT_FOUND", "Student not found.", 404)
+            if not actor_is_admin:
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM academy_subscriptions
+                        WHERE user_id = %s AND payment_confirmed_at IS NOT NULL
+                    ) OR EXISTS (
+                        SELECT 1 FROM academy_payments
+                        WHERE confirmed AND group_type = %s AND parent_phone = ANY(%s)
+                          AND lower(child_name) = lower(%s)
+                    ) AS paid
+                    """,
+                    (student_id, student["group_type"], kz_phone_variants(student["parent_phone"]),
+                     student["child_name"]),
+                )
+                if cur.fetchone()["paid"]:
+                    raise SubscriptionError(
+                        "STUDENT_HAS_PAYMENTS", "Student has confirmed payments; only an admin can delete.", 409
+                    )
+            cur.execute(
+                "SELECT attachment_path FROM academy_student_comments "
+                "WHERE user_id = %s AND attachment_path IS NOT NULL",
+                (student_id,),
+            )
+            files = [r["attachment_path"] for r in cur.fetchall()]
+            cur.execute("UPDATE academy_trials SET user_id = NULL WHERE user_id = %s", (student_id,))
+            cur.execute("DELETE FROM academy_users WHERE id = %s", (student_id,))
+    for name in files:  # only after the commit: a rollback must not lose files
+        academy_attachments.delete(name)
 
 
 def student_exists(student_id: int) -> bool:

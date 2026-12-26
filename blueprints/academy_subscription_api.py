@@ -331,3 +331,30 @@ def comment_attachment(sport: str, comment_id: int):
         return _not_found("Attachment not found.")
     data, mime, name = found
     return send_file(BytesIO(data), mimetype=mime, download_name=name, as_attachment=False)
+
+
+# ---------------------------------------------------------------- archive / restore / delete
+
+
+@academy_subscription_api.post("/api/<string:sport>/students/<int:student_id>/archive", defaults={"archived": True})
+@academy_subscription_api.post("/api/<string:sport>/students/<int:student_id>/restore", defaults={"archived": False})
+def archive_student(sport: str, student_id: int, archived: bool):
+    if err := _bad_sport(sport):
+        return err
+    if not academy_repo.user_belongs_to_type(student_id, sport):
+        return _not_found("Student not found.")
+    row = repo.set_archived(student_id, archived, _body().get("actor"))
+    return _ok(_serialize(row)) if row else _not_found("Student not found.")
+
+
+@academy_subscription_api.delete("/api/<string:sport>/students/<int:student_id>")
+def delete_student(sport: str, student_id: int):
+    if err := _bad_sport(sport):
+        return err
+    if not academy_repo.user_belongs_to_type(student_id, sport):
+        return _not_found("Student not found.")
+    try:
+        repo.delete_student(student_id, actor_is_admin=_body().get("actor_is_admin") is True)
+    except repo.SubscriptionError as exc:
+        return _err(exc.code, exc.message, exc.status)
+    return "", 204

@@ -158,3 +158,125 @@ def test_no_comment_update_or_delete_routes(client):
         assert getattr(client, method)(f"/api/football/comments/{comment_id}", json={"text": "x"},
                                        headers=_HDR).status_code in (404, 405)
     assert _sql("SELECT text FROM academy_student_comments WHERE id = %s", (comment_id,)) == ("permanent",)
+
+
+# ---------------------------------------------------------------- B6 archive / restore / delete
+
+
+def _subscription(student_id: int, confirmed: bool) -> int:
+    return _sql(
+        """
+        INSERT INTO academy_subscriptions (sport, user_id, type_name, duration_months, start_date, end_date,
+                                           base_price, final_price, payment_method, status, payment_confirmed_at)
+        VALUES ('football', %s, 'CACT type', 1, '2027-01-10', '2027-02-10', 1000, 1000, 'cash', %s,
+                CASE WHEN %s THEN NOW() END)
+        RETURNING id
+        """,
+        (student_id, "active" if confirmed else "pending_payment", confirmed),
+    )[0]
+
+
+def _listed(client, archived: bool = False) -> set[int]:
+    url = "/api/football/students" + ("?archived=true" if archived else "")
+    return {s["id"] for s in client.get(url, headers=_HDR).get_json()["data"]["students"]}
+
+
+def _delete(client, student_id, admin: bool = False):
+    body = {"actor": _ACTOR, **({"actor_is_admin": True} if admin else {})}
+    return client.delete(f"/api/football/students/{student_id}", json=body, headers=_HDR)
+
+
+def test_archive_hides_from_list_and_restore_keeps_history(client):
+    student_id = _student(_group())
+    _comment(client, student_id, text="history")
+    _subscription(student_id, confirmed=True)
+
+    r = client.post(f"/api/football/students/{student_id}/archive", json={"actor": _ACTOR}, headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["data"]["archived_at"]
+    assert _sql("SELECT archived_by_email FROM academy_users WHERE id = %s", (student_id,)) == ("m@cact.kz",)
+    assert student_id not in _listed(client) and student_id in _listed(client, archived=True)
+
+    r = client.post(f"/api/football/students/{student_id}/restore", json={"actor": _ACTOR}, headers=_HDR)
+    assert r.status_code == 200 and r.get_json()["data"]["archived_at"] is None
+    assert student_id in _listed(client) and student_id not in _listed(client, archived=True)
+    assert _sql("SELECT COUNT(*) FROM academy_student_comments WHERE user_id = %s", (student_id,)) == (1,)
+    assert _sql("SELECT COUNT(*) FROM academy_subscriptions WHERE user_id = %s", (student_id,)) == (1,)
+
+    assert client.post(f"/api/boxing/students/{student_id}/archive", json={}, headers=_HDR).status_code == 404
+
+
+def test_archived_list_only_archived(client):
+    group_id = _group()
+    kept = _student(group_id)
+    gone = _student(group_id, phone="77010000002", name="CACT gone")
+    client.post(f"/api/football/students/{gone}/archive", json={"actor": _ACTOR}, headers=_HDR)
+    assert {kept, gone} & _listed(client, archived=True) == {gone}
+    assert {kept, gone} & _listed(client) == {kept}
+
+
+def test_manager_delete_blocked_by_confirmed_payment_subscription(client):
+    group_id = _group()
+    paid = _student(group_id)
+    _subscription(paid, confirmed=True)
+    r = _delete(client, paid)
+    assert r.status_code == 409 and r.get_json()["code"] == "STUDENT_HAS_PAYMENTS"
+    assert _sql("SELECT COUNT(*) FROM academy_users WHERE id = %s", (paid,)) == (1,)
+
+    # An unpaid (pending) subscription does not block a manager.
+    unpaid = _student(group_id, phone="77010000003", name="CACT unpaid")
+    _subscription(unpaid, confirmed=False)
+    assert _delete(client, unpaid).status_code == 204
+    assert _sql("SELECT COUNT(*) FROM academy_users WHERE id = %s", (unpaid,)) == (0,)
+
+    # The admin may always delete.
+    assert _delete(client, paid, admin=True).status_code == 204
+
+
+def test_manager_delete_blocked_by_confirmed_academy_payment_match(client):
+    student_id = _student(_group(), phone="77010000004", name="CACT Payer")
+
+    def payment(phone, name, group_type, confirmed):
+        _sql("INSERT INTO academy_payments (group_type, child_name, parent_phone, confirmed) VALUES (%s, %s, %s, %s)",
+             (group_type, name, phone, confirmed))
+
+    # None of these match: unconfirmed, other sport, other child, other phone.
+    payment("+77010000004", "CACT Payer", "football", False)
+    payment("+77010000004", "CACT Payer", "boxing", True)
+    payment("+77010000004", "CACT Someone", "football", True)
+    payment("+77019999999", "CACT Payer", "football", True)
+    blocked_by = "87010000004"  # same number in the local 8-format, name in another case
+    payment(blocked_by, "cact payer", "football", True)
+
+    r = _delete(client, student_id)
+    assert r.status_code == 409 and r.get_json()["code"] == "STUDENT_HAS_PAYMENTS"
+    _sql("DELETE FROM academy_payments WHERE parent_phone = %s", (blocked_by,))
+    assert _delete(client, student_id).status_code == 204
+
+
+def test_admin_delete_cascades_and_removes_attachment_files(client):
+    student_id = _student(_group())
+    comment = _comment(client, student_id, text="file", attachment={"name": "a.jpg", "mime": "image/jpeg",
+                                                                     "base64": _b64(_JPEG)}).get_json()["data"]
+    path = _sql("SELECT attachment_path FROM academy_student_comments WHERE id = %s", (comment["id"],))[0]
+    file_path = os.path.join(os.environ["ACADEMY_ATTACHMENTS_DIR"], path)
+    sub_id = _subscription(student_id, confirmed=True)
+    _sql("INSERT INTO academy_subscription_events (subscription_id, kind) VALUES (%s, 'created')", (sub_id,))
+    assert os.path.exists(file_path)
+
+    assert _delete(client, student_id, admin=True).status_code == 204
+    assert _sql("SELECT COUNT(*) FROM academy_users WHERE id = %s", (student_id,)) == (0,)
+    assert _sql("SELECT COUNT(*) FROM academy_subscriptions WHERE user_id = %s", (student_id,)) == (0,)
+    assert _sql("SELECT COUNT(*) FROM academy_subscription_events WHERE subscription_id = %s", (sub_id,)) == (0,)
+    assert _sql("SELECT COUNT(*) FROM academy_student_comments WHERE user_id = %s", (student_id,)) == (0,)
+    assert not os.path.exists(file_path)
+    assert _delete(client, student_id, admin=True).status_code == 404
+
+
+def test_delete_nulls_trial_user_id(client):
+    group_id = _group()
+    student_id = _student(group_id)
+    trial_id = _sql("INSERT INTO academy_trials (group_id, phone, child_name, user_id) VALUES (%s, %s, %s, %s) "
+                    "RETURNING id", (group_id, "77010000001", "CACT kid", student_id))[0]
+    assert _delete(client, student_id).status_code == 204
+    assert _sql("SELECT user_id FROM academy_trials WHERE id = %s", (trial_id,)) == (None,)
