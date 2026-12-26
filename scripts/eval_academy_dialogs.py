@@ -43,7 +43,7 @@ CASES = Path(__file__).resolve().parent.parent / "tests" / "eval" / "academy_dia
 EVIDENCE_BOTS = {"766688233186438": "dopsy_fs_school", "829245460282058": "dopsy_boxing"}
 
 # ── Judges: independent of the implementation's own regexes ──────────────────
-GREET_RE = re.compile(r"здравствуй|добр(ый|ое) (день|вечер|утро)|с[әа]лемет|саламат|ассалау|қайырлы", re.I)
+GREET_RE = re.compile(r"здравствуй|приветству|добр(ый|ое|ого) (день|вечер|утро|времени)|с[әа]лемет|саламат|ассалау|қайырлы", re.I)
 KK_RE = re.compile(r"[әіңғүұқөһӘІҢҒҮҰҚӨҺ]")
 HANDOVER_MARKS = ("Передал администратору", "Әкімшіге жеткіздім",
                   *(t.rstrip(".") for t in message_handler._ACADEMY_UNCLEAR_REPLY.values()))
@@ -305,8 +305,9 @@ def main() -> int:
             "evidence_chats": len(res),
         }
         metrics.update(m)
-        if (m["evidence_chats_multi_greeting"] > 1 or m["evidence_identical_replies"]
-                or m["evidence_handovers"] or m["evidence_errors"]):
+        # Handovers are reported, not gated: in the evidence they are live-person
+        # requests, irritation and existing clients — legitimate.
+        if m["evidence_chats_multi_greeting"] > 1 or m["evidence_identical_replies"] or m["evidence_errors"]:
             failed.append("evidence")
         if args.judge:
             judge(res)

@@ -332,6 +332,33 @@ def format_weekday_schedule(classes: list[dict], lang: str = "ru") -> str:
     return "\n".join(lines)
 
 
+def format_week_schedule_summary(bot_name: str, lang: str = "ru") -> str:
+    """One line per group: its days and times for the whole week.
+
+    For «во сколько тренировки?» with no weekday named — a real answer from
+    the DB instead of «зависит от группы». No eligibility gating.
+    """
+    weekday_names = _WEEKDAY_KK if lang == "kk" else _WEEKDAY_RU
+    by_group: dict[str, dict[str, list[int]]] = {}
+    for c in academy_repo.get_groups_info(bot_name=bot_name):
+        name = c.get("group_name") or f"#{c.get('group_id')}"
+        span = f"{fmt_hhmm(c['time_start'])}–{fmt_hhmm(c['time_end'])}"
+        by_group.setdefault(name, {}).setdefault(span, []).append(c["training_day"])
+    if not by_group:
+        return ""
+    lines = [
+        "Расписание групп (группа подбирается по году рождения ребёнка):" if lang != "kk"
+        else "Топтар кестесі (топ баланың туған жылына қарай таңдалады):"
+    ]
+    for name in sorted(by_group):
+        parts = [
+            f"{', '.join(weekday_names[d] for d in sorted(days))} {span}"
+            for span, days in sorted(by_group[name].items(), key=lambda kv: min(kv[1]))
+        ]
+        lines.append(f"• {name}: {'; '.join(parts)}")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Class lookup for the LLM trial flow
 #

@@ -1,6 +1,5 @@
 """Tester round 1: edge cases around greet-once that the implementer's suite
-doesn't pin down. xfail(strict) marks a known defect: it flips to a failure
-once fixed, so the marker gets removed then.
+doesn't pin down.
 """
 from datetime import timedelta
 
@@ -18,7 +17,6 @@ academy = _base.academy  # the shared fixture
 pytestmark = pytest.mark.no_db
 
 
-@pytest.mark.xfail(strict=True, reason="defect: the address regex runs with re.I and eats a lowercase yes/no")
 @pytest.mark.parametrize("reply, expected", [
     ("Здравствуйте, да, можно записаться", "Да, можно записаться"),
     ("Сәлеметсіз бе, иә, болады", "Иә, болады"),

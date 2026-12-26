@@ -53,6 +53,9 @@ def test_is_bare_greeting_rejects_requests(text):
     ("Адрес: Сығанақ 6Ф", "Адрес: Сығанақ 6Ф"),
     ("Здравствуйте!", ""),
     ("Здравствуйте, Айгерим! Абонемент 28 000 тг", "Абонемент 28 000 тг"),
+    ("Приветствуем вас! Абонемент 28 000 тг", "Абонемент 28 000 тг"),
+    ("Приветствую! Занятия 3 раза в неделю", "Занятия 3 раза в неделю"),
+    ("Доброго времени суток! Мы на Сығанақ 6", "Мы на Сығанақ 6"),
 ])
 def test_strip_leading_greeting(reply, expected):
     assert strip_leading_greeting(reply) == expected
@@ -251,3 +254,30 @@ def test_repeated_thanks_mid_signup_is_silent(academy):
     message_handler.handle_incoming_message(_text("ок"))
     assert academy["sent"] == []
     assert academy["paused"] == []
+
+
+# ── «во сколько тренировки?» with no weekday: the week from the DB ───────────
+
+_GROUPS = [
+    {"group_id": 1, "group_name": "Group 2019-2020", "training_day": 1, "time_start": "16:00:00", "time_end": "17:15:00"},
+    {"group_id": 1, "group_name": "Group 2019-2020", "training_day": 3, "time_start": "16:00:00", "time_end": "17:15:00"},
+    {"group_id": 1, "group_name": "Group 2019-2020", "training_day": 5, "time_start": "09:30:00", "time_end": "10:45:00"},
+]
+
+
+def test_week_schedule_summary_groups_days_by_time(monkeypatch):
+    from integrations import trial
+    monkeypatch.setattr(trial.academy_repo, "get_groups_info", lambda bot_name: _GROUPS)
+    text = trial.format_week_schedule_summary("dopsy_fs_school", "ru")
+    assert "• Group 2019-2020: Вт, Чт 16:00–17:15; Сб 09:30–10:45" in text
+    monkeypatch.setattr(trial.academy_repo, "get_groups_info", lambda bot_name: [])
+    assert trial.format_week_schedule_summary("dopsy_fs_school", "ru") == ""
+
+
+def test_schedule_question_without_weekday_answers_from_db(academy, monkeypatch):
+    monkeypatch.setattr(message_handler.trial.academy_repo, "get_groups_info", lambda bot_name: _GROUPS)
+    academy["intent"] = ("question_schedule", "ru")
+    message_handler.handle_incoming_message(_text("Во сколько проходят тренировки?"))
+    assert "16:00–17:15" in academy["sent"][0]
+    assert academy["sent"][0].endswith(message_handler._TRIAL_INVITE["ru"])
+    assert academy["contexts"] == []  # the LLM never ran

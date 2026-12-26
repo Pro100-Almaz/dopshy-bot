@@ -417,6 +417,12 @@ def _without_closing_question(reply: str | None) -> str:
     return "\n\n".join(paragraphs)
 
 
+_TRIAL_INVITE = {
+    "ru": "Хотите записаться на пробное занятие? Напишите, сколько лет ученику — подберём группу.",
+    "kk": "Сынақ сабағына жазылғыңыз келе ме? Оқушының жасын жазыңыз — топ таңдап береміз.",
+}
+
+
 def _with_pending(answer: str, pending: str | None) -> str:
     return f"{answer}\n\n{pending}" if pending else answer
 
@@ -1152,6 +1158,12 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
                     classes = trial.list_classes_by_weekday(bot_config["name"], weekdays)
                     handle_reply = _with_pending(trial.format_weekday_schedule(classes, trial_lang), pending)
                     academy_reply(handle_reply)
+                    return
+                # No weekday named: the whole week by group, from the DB — the
+                # docs hold no class times and the LLM must not invent them.
+                summary = "" if (weekdays or fitting_ctx) else trial.format_week_schedule_summary(bot_name, trial_lang)
+                if summary:
+                    academy_reply(_with_pending(summary, pending or _TRIAL_INVITE[trial_lang]))
                     return
 
             if trial_intent in ("trial_new", "trial_continue"):
