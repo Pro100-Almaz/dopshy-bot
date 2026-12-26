@@ -219,9 +219,12 @@ def add_months(d: date, months: int) -> date:
     return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
 
 
-def display_state(status: str, end_date: date) -> str:
+def display_state(status: str, end_date: date, freezes: list[dict] | None = None) -> str:
     if status != "active":
         return status
+    now = today()
+    if any(f["from_date"] <= now <= f["to_date"] for f in freezes or ()):
+        return "frozen"
     left = (end_date - today()).days
     if left < 0:
         return "expired"
@@ -280,16 +283,27 @@ def quote(
     }
 
 
-def _insert_event(cur, subscription_id: int, kind: str, actor, days=None, reason=None, old_end=None, new_end=None):
+def _insert_event(cur, subscription_id: int, kind: str, actor, days=None, reason=None, old_end=None, new_end=None,
+                  from_date=None, to_date=None):
     email, name = _actor(actor)
     cur.execute(
         """
         INSERT INTO academy_subscription_events
-            (subscription_id, kind, days, reason, old_end_date, new_end_date, actor_email, actor_name)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            (subscription_id, kind, days, reason, old_end_date, new_end_date, actor_email, actor_name,
+             from_date, to_date)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
-        (subscription_id, kind, days, reason, old_end, new_end, email, name),
+        (subscription_id, kind, days, reason, old_end, new_end, email, name, from_date, to_date),
     )
+
+
+def _freezes(events: list[dict]) -> list[dict]:
+    """Date-range freezes of one subscription (legacy open-ended 'frozen' events have no range)."""
+    return [
+        {"from_date": e["from_date"], "to_date": e["to_date"], "days": e["days"], "reason": e["reason"]}
+        for e in events
+        if e["kind"] == "frozen" and e.get("from_date") is not None
+    ]
 
 
 def _with_events(cur, rows: list[dict]) -> list[dict]:
@@ -302,13 +316,20 @@ def _with_events(cur, rows: list[dict]) -> list[dict]:
     events: dict[int, list[dict]] = {}
     for event in cur.fetchall():
         events.setdefault(event["subscription_id"], []).append(dict(event))
-    return [
-        {**r, "display_state": display_state(r["status"], r["end_date"]), "events": events.get(r["id"], [])}
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        sub_events = events.get(r["id"], [])
+        freezes = _freezes(sub_events)
+        out.append(
+            {**r, "display_state": display_state(r["status"], r["end_date"], freezes), "events": sub_events,
+             "freezes": freezes}
+        )
+    return out
 
 
-def _check_overlap(cur, user_id: int, start: date, end: date, exclude_id: int | None = None) -> None:
+def _check_overlap(
+    cur, user_id: int, start: date, end: date, exclude_id: int | None = None, field: str = "start_date"
+) -> None:
     """409 if [start, end) overlaps another non-cancelled subscription of the student.
 
     Back-to-back is fine: a renewal may start on the previous end date.
@@ -326,7 +347,7 @@ def _check_overlap(cur, user_id: int, start: date, end: date, exclude_id: int | 
     )
     if cur.fetchone():
         raise SubscriptionError(
-            "SUBSCRIPTION_OVERLAP", "Dates overlap another subscription of this student.", 409, "start_date"
+            "SUBSCRIPTION_OVERLAP", "Dates overlap another subscription of this student.", 409, field
         )
 
 
@@ -507,14 +528,15 @@ def cancel(subscription_id: int, reason, actor) -> dict:
     return _transition(subscription_id, ("pending_payment", "active"), apply)
 
 
-def _shift_end(cur, row, days: int, extra_sql: str = "") -> date:
+def _shift_end(cur, row, days: int, field: str) -> date:
+    """Move end_date by `days`; an overlap 409 names `field` (the dialog's input: days / to_date)."""
     new_end = row["end_date"] + timedelta(days=days)
     if new_end.year > YEAR_MAX:
         raise _validation(f"days: the end date would pass year {YEAR_MAX}.")
     # Same student lock as create_subscription, so every overlap check of a student is serialized.
     cur.execute("SELECT 1 FROM academy_users WHERE id = %s FOR UPDATE", (row["user_id"],))
-    _check_overlap(cur, row["user_id"], row["start_date"], new_end, exclude_id=row["id"])
-    cur.execute(f"UPDATE academy_subscriptions SET end_date = %s{extra_sql} WHERE id = %s", (new_end, row["id"]))
+    _check_overlap(cur, row["user_id"], row["start_date"], new_end, exclude_id=row["id"], field=field)
+    cur.execute("UPDATE academy_subscriptions SET end_date = %s WHERE id = %s", (new_end, row["id"]))
     return new_end
 
 
@@ -524,36 +546,42 @@ def extend(subscription_id: int, days, reason, actor) -> dict:
     reason = _reason(reason)
 
     def apply(cur, row):
-        new_end = _shift_end(cur, row, days)
+        new_end = _shift_end(cur, row, days, "days")
         _insert_event(cur, row["id"], "extended", actor, days=days, reason=reason, old_end=row["end_date"],
                       new_end=new_end)
 
     return _transition(subscription_id, ("active", "frozen"), apply)
 
 
-def freeze(subscription_id: int, reason, actor) -> dict:
+def freeze(subscription_id: int, from_date: date, to_date: date, reason, actor) -> dict:
+    """Freeze [from_date, to_date] decided up front: end_date moves by its length; status stays active."""
     reason = _reason(reason)
+    if from_date > to_date:
+        raise _validation("to_date must be on or after from_date.", "to_date")
+    days = (to_date - from_date).days + 1
 
     def apply(cur, row):
+        if not row["start_date"] <= from_date <= row["end_date"]:
+            raise _validation(
+                f"from_date must be within the subscription ({row['start_date']}..{row['end_date']}).", "from_date"
+            )
         cur.execute(
-            "UPDATE academy_subscriptions SET status = 'frozen', frozen_since = %s WHERE id = %s",
-            (today(), row["id"]),
+            """
+            SELECT 1 FROM academy_subscription_events
+            WHERE subscription_id = %s AND kind = 'frozen' AND from_date <= %s AND to_date >= %s
+            LIMIT 1
+            """,
+            (row["id"], to_date, from_date),
         )
-        _insert_event(cur, row["id"], "frozen", actor, reason=reason)
+        if cur.fetchone():
+            raise SubscriptionError(
+                "INVALID_STATE", "The freeze overlaps an earlier freeze of this subscription.", 409, "from_date"
+            )
+        new_end = _shift_end(cur, row, days, "to_date")
+        _insert_event(cur, row["id"], "frozen", actor, days=days, reason=reason, old_end=row["end_date"],
+                      new_end=new_end, from_date=from_date, to_date=to_date)
 
     return _transition(subscription_id, ("active",), apply)
-
-
-def unfreeze(subscription_id: int, reason, actor) -> dict:
-    reason = _reason(reason)
-
-    def apply(cur, row):
-        days = max((today() - (row["frozen_since"] or today())).days, 0)
-        new_end = _shift_end(cur, row, days, ", status = 'active', frozen_since = NULL")
-        _insert_event(cur, row["id"], "unfrozen", actor, days=days, reason=reason, old_end=row["end_date"],
-                      new_end=new_end)
-
-    return _transition(subscription_id, ("frozen",), apply)
 
 
 def recompute_subscribed(user_id: int | None = None) -> None:
@@ -562,7 +590,8 @@ def recompute_subscribed(user_id: int | None = None) -> None:
     Only students with at least one subscription whose payment was ever confirmed are
     touched (also after that subscription is cancelled); everyone else keeps the manual
     flag (all pre-launch subscribers, also while their first renewal waits in pending_payment).
-    subscribed = an active/frozen subscription with end_date >= today exists.
+    subscribed = an active subscription with end_date >= today exists (a running freeze keeps it active;
+    'frozen' is the legacy open-ended status).
     """
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -618,17 +647,28 @@ def current_subscriptions(user_ids: list[int]) -> dict[int, dict]:
                 """,
                 (list(user_ids), now, now),
             )
-            return {
-                r["user_id"]: {
+            rows = cur.fetchall()
+            cur.execute(
+                "SELECT * FROM academy_subscription_events WHERE subscription_id = ANY(%s) AND kind = 'frozen' "
+                "ORDER BY created_at, id",
+                ([r["id"] for r in rows],),
+            )
+            events: dict[int, list[dict]] = {}
+            for event in cur.fetchall():
+                events.setdefault(event["subscription_id"], []).append(dict(event))
+            result = {}
+            for r in rows:
+                freezes = _freezes(events.get(r["id"], []))
+                result[r["user_id"]] = {
                     "id": r["id"],
                     "status": r["status"],
-                    "display_state": display_state(r["status"], r["end_date"]),
+                    "display_state": display_state(r["status"], r["end_date"], freezes),
                     "start_date": r["start_date"],
                     "end_date": r["end_date"],
                     "final_price": r["final_price"],
+                    "freezes": freezes,
                 }
-                for r in cur.fetchall()
-            }
+            return result
 
 
 def current_subscription(user_id: int) -> dict | None:

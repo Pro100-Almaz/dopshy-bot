@@ -130,7 +130,7 @@ def test_out_of_range_bounds_are_422_with_field(client, today):
 
 
 def test_extend_waits_for_the_student_lock(client, today):
-    """extend/unfreeze take the same student row lock as create_subscription before the overlap check."""
+    """extend/freeze take the same student row lock as create_subscription before the overlap check."""
     group_id = _group()
     student_id = _student(group_id)
     sub = _active(client, student_id, group_id)

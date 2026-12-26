@@ -72,15 +72,15 @@ def test_state_machine_rejects_wrong_transitions(client, today):
     r = _create(client, _student(group_id), group_id)
     pending = r.get_json()["data"]["subscription"]["id"]
     base = f"/api/football/subscriptions/{pending}"
-    for action in ("extend", "freeze", "unfreeze"):
-        r = client.post(f"{base}/{action}", json={"days": 2, "reason": "x"}, headers=_HDR)
+    for action in ("extend", "freeze"):
+        r = client.post(f"{base}/{action}", json={"days": 2, "reason": "x", "from_date": "2027-01-12",
+                                                  "to_date": "2027-01-13"}, headers=_HDR)
         assert r.status_code == 409 and r.get_json()["code"] == "INVALID_STATE", action
     assert client.post(f"{base}/confirm-payment", json={}, headers=_HDR).status_code == 200
     r = client.post(f"{base}/confirm-payment", json={}, headers=_HDR)
     assert r.status_code == 409 and r.get_json()["code"] == "ALREADY_CONFIRMED"
     assert "message" in r.get_json()
-    r = client.post(f"{base}/unfreeze", json={"reason": "x"}, headers=_HDR)
-    assert r.status_code == 409 and r.get_json()["code"] == "INVALID_STATE"
+    assert client.post(f"{base}/unfreeze", json={"reason": "x"}, headers=_HDR).status_code == 404
     assert client.post(f"{base}/bogus", json={"reason": "x"}, headers=_HDR).status_code == 404
     # wrong sport path for the same id
     assert client.post(f"/api/boxing/subscriptions/{pending}/cancel", json={"reason": "x"},

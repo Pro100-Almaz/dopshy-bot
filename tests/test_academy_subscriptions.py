@@ -435,42 +435,98 @@ def test_extend_requires_reason(client, today):
     assert repo.get_subscription(sub["id"])["end_date"] == date(2027, 2, 10)
 
 
-def test_freeze_unfreeze_adds_frozen_days(client, today):
+def _freeze(client, sub_id, from_date, to_date, reason="болезнь, справка"):
+    return client.post(f"/api/football/subscriptions/{sub_id}/freeze",
+                       json={"from_date": from_date, "to_date": to_date, "reason": reason, "actor": _ACTOR},
+                       headers=_HDR)
+
+
+def test_freeze_range_moves_end_date(client, today):
     group_id = _group()
     today(date(2027, 1, 1))
     student_id = _student(group_id)
-    sub = _active(client, student_id, group_id, start_date="2026-12-20")
-    assert sub["end_date"] == "2027-01-20"
-    r = client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "травма"}, headers=_HDR)
-    frozen = r.get_json()["data"]["subscription"]
-    assert (frozen["status"], frozen["frozen_since"]) == ("frozen", "2027-01-01")
-    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
-    today(date(2027, 1, 5))
-    r = client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "вернулся"}, headers=_HDR)
-    data = r.get_json()["data"]["subscription"]
-    assert (data["status"], data["frozen_since"], data["end_date"]) == ("active", None, "2027-01-24")
-    assert (data["events"][-1]["kind"], data["events"][-1]["days"]) == ("unfrozen", 4)
-    # Freeze and unfreeze require a reason; unfreeze only from frozen.
-    assert client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={},
-                       headers=_HDR).status_code == 422
-    assert client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "x"},
-                       headers=_HDR).status_code == 409
-
-
-def test_extend_while_frozen_then_unfreeze(client, today):
-    group_id = _group()
-    today(date(2027, 1, 1))
-    sub = _active(client, _student(group_id), group_id, start_date="2026-12-31")
+    sub = _active(client, student_id, group_id, start_date="2026-12-31")
     assert sub["end_date"] == "2027-01-31"
-    client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "a"}, headers=_HDR)
-    r = client.post(f"/api/football/subscriptions/{sub['id']}/extend", json={"days": 2, "reason": "b"},
-                    headers=_HDR)
-    assert r.get_json()["data"]["subscription"]["end_date"] == "2027-02-02" and r.get_json()["data"]["subscription"]["status"] == "frozen"
-    today(date(2027, 1, 11))
-    r = client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "c"}, headers=_HDR)
+    r = _freeze(client, sub["id"], "2027-01-05", "2027-01-08")
+    assert r.status_code == 200, r.get_json()
     data = r.get_json()["data"]["subscription"]
-    assert data["end_date"] == "2027-02-12"  # +2 extend, +10 frozen, each once
-    assert [e["kind"] for e in data["events"]] == ["created", "payment_confirmed", "frozen", "extended", "unfrozen"]
+    assert (data["status"], data["end_date"], data["display_state"]) == ("active", "2027-02-04", "active")
+    event = data["events"][-1]
+    assert (event["kind"], event["days"], event["from_date"], event["to_date"]) == (
+        "frozen", 4, "2027-01-05", "2027-01-08")
+    assert (event["old_end_date"], event["new_end_date"], event["actor_email"]) == (
+        "2027-01-31", "2027-02-04", "m@x.kz")
+    assert data["freezes"] == [{"from_date": "2027-01-05", "to_date": "2027-01-08", "days": 4,
+                                "reason": "болезнь, справка"}]
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
+    # Inside the range the subscription reads as frozen (and stays subscribed); after it, active again.
+    for day, state in ((date(2027, 1, 5), "frozen"), (date(2027, 1, 8), "frozen"), (date(2027, 1, 9), "active")):
+        today(day)
+        assert repo.get_subscription(sub["id"])["display_state"] == state, day
+        current = repo.current_subscription(student_id)
+        assert current["display_state"] == state and current["freezes"][0]["days"] == 4
+        repo.recompute_subscribed(student_id)
+        assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
+
+
+def test_freeze_validation(client, today):
+    group_id = _group()
+    sub = _active(client, _student(group_id), group_id)  # 2027-01-10 .. 2027-02-10
+    for body, field in (
+        ({"from_date": "2027-01-12", "to_date": "2027-01-14"}, "reason"),
+        ({"from_date": "2027-01-12", "to_date": "2027-01-14", "reason": "  "}, "reason"),
+        ({"from_date": "2027-01-15", "to_date": "2027-01-14", "reason": "x"}, "to_date"),
+        ({"from_date": "2027-01-09", "to_date": "2027-01-14", "reason": "x"}, "from_date"),
+        ({"from_date": "2027-02-11", "to_date": "2027-02-14", "reason": "x"}, "from_date"),
+        ({"to_date": "2027-01-14", "reason": "x"}, "from_date"),
+        ({"from_date": "12.01.2027", "to_date": "2027-01-14", "reason": "x"}, "from_date"),
+    ):
+        r = client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json=body, headers=_HDR)
+        assert r.status_code == 422 and r.get_json()["field"] == field, (body, r.get_json())
+    assert repo.get_subscription(sub["id"])["end_date"] == date(2027, 2, 10)
+    # Travel on the parent's request: no certificate needed; the range may run past end_date.
+    r = _freeze(client, sub["id"], "2027-02-10", "2027-02-20", reason="поездка, заявление родителя")
+    assert r.status_code == 200 and r.get_json()["data"]["subscription"]["end_date"] == "2027-02-21"
+
+
+def test_freeze_overlapping_earlier_freeze_is_409(client, today):
+    group_id = _group()
+    sub = _active(client, _student(group_id), group_id)  # 2027-01-10 .. 2027-02-10
+    assert _freeze(client, sub["id"], "2027-01-12", "2027-01-14").status_code == 200  # end -> 2027-02-13
+    for from_date, to_date in (("2027-01-14", "2027-01-16"), ("2027-01-10", "2027-01-12"), ("2027-01-13", "2027-01-13")):
+        r = _freeze(client, sub["id"], from_date, to_date)
+        assert r.status_code == 409 and r.get_json()["code"] == "INVALID_STATE", r.get_json()
+        assert r.get_json()["field"] == "from_date"
+    r = _freeze(client, sub["id"], "2027-01-15", "2027-01-16")  # adjacent is fine
+    assert r.status_code == 200 and r.get_json()["data"]["subscription"]["end_date"] == "2027-02-15"
+    assert [f["days"] for f in r.get_json()["data"]["subscription"]["freezes"]] == [3, 2]
+
+
+def test_freeze_only_active_and_unfreeze_gone(client, today):
+    group_id = _group()
+    r = _create(client, _student(group_id), group_id)
+    pending = r.get_json()["data"]["subscription"]["id"]
+    r = _freeze(client, pending, "2027-01-12", "2027-01-14")
+    assert r.status_code == 409 and r.get_json()["code"] == "INVALID_STATE"
+    r = client.post(f"/api/football/subscriptions/{pending}/unfreeze", json={"reason": "x"}, headers=_HDR)
+    assert r.status_code in (404, 405)
+    assert not hasattr(repo, "unfreeze")
+    # A wrong-status 409 names no field (only the overlapping-freeze 409 does).
+    r = _freeze(client, pending, "2027-01-12", "2027-01-14")
+    assert r.status_code == 409 and r.get_json()["code"] == "INVALID_STATE" and r.get_json().get("field") is None
+
+
+def test_retroactive_freeze_on_expired_active(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    sub = _active(client, student_id, group_id)  # 2027-01-10 .. 2027-02-10
+    today(date(2027, 2, 15))
+    assert repo.get_subscription(sub["id"])["display_state"] == "expired"
+    r = _freeze(client, sub["id"], "2027-01-20", "2027-01-29")
+    assert r.status_code == 200, r.get_json()
+    data = r.get_json()["data"]["subscription"]
+    assert (data["end_date"], data["display_state"]) == ("2027-02-20", "active")
+    assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (student_id,))[0] is True
 
 
 def test_cancel_requires_reason(client, today):
@@ -555,7 +611,7 @@ def test_students_list_new_fields_and_archived_filter(client, today):
     assert active_id in listed and archived_id not in listed
     current = listed[active_id]["current_subscription"]
     assert current == {"id": sub["id"], "status": "pending_payment", "display_state": "pending_payment",
-                       "start_date": "2027-01-10", "end_date": "2027-02-10", "final_price": 28000}
+                       "start_date": "2027-01-10", "end_date": "2027-02-10", "final_price": 28000, "freezes": []}
     assert {"parent_name", "child_birth_date", "archived_at"} <= set(listed[active_id])
 
     archived = {s["id"]: s for s in

@@ -197,23 +197,16 @@ def test_quote_rejects_negative_custom_discount(client):
     assert r.status_code == 422, r.get_json()
 
 
-def test_unfreeze_same_day_adds_zero(client, today):
+def test_cancel_allowed_after_freeze(client, today):
+    """A freeze keeps the status 'active', so the usual active transitions still apply."""
     group_id = _group()
     sub = _active(client, _student(group_id), group_id)
-    client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "a"}, headers=_HDR)
-    data = client.post(f"/api/football/subscriptions/{sub['id']}/unfreeze", json={"reason": "b"},
-                       headers=_HDR).get_json()["data"]["subscription"]
-    assert data["end_date"] == "2027-02-10" and data["events"][-1]["days"] == 0
-
-
-def test_frozen_cannot_be_cancelled_or_confirmed(client, today):
-    group_id = _group()
-    sub = _active(client, _student(group_id), group_id)
-    client.post(f"/api/football/subscriptions/{sub['id']}/freeze", json={"reason": "a"}, headers=_HDR)
-    for action, body in (("cancel", {"reason": "x"}), ("confirm-payment", {}), ("freeze", {"reason": "x"})):
-        r = client.post(f"/api/football/subscriptions/{sub['id']}/{action}", json=body, headers=_HDR)
-        code = "ALREADY_CONFIRMED" if action == "confirm-payment" else "INVALID_STATE"
-        assert r.status_code == 409 and r.get_json()["code"] == code, action
+    client.post(f"/api/football/subscriptions/{sub['id']}/freeze",
+                json={"from_date": "2027-01-12", "to_date": "2027-01-14", "reason": "a"}, headers=_HDR)
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/confirm-payment", json={}, headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "ALREADY_CONFIRMED"
+    r = client.post(f"/api/football/subscriptions/{sub['id']}/cancel", json={"reason": "x"}, headers=_HDR)
+    assert r.status_code == 200 and r.get_json()["data"]["subscription"]["status"] == "cancelled"
 
 
 def test_extend_must_not_overlap_next_subscription(client, today):
@@ -225,20 +218,21 @@ def test_extend_must_not_overlap_next_subscription(client, today):
     r = client.post(f"/api/football/subscriptions/{first['id']}/extend", json={"days": 5, "reason": "x"},
                     headers=_HDR)
     assert r.status_code == 409, r.get_json()
-    assert r.get_json()["code"] == "SUBSCRIPTION_OVERLAP"
+    assert r.get_json()["code"] == "SUBSCRIPTION_OVERLAP" and r.get_json()["field"] == "days"
 
 
-def test_unfreeze_must_not_overlap_next_subscription(client, today):
-    """Owner decision: unfreeze gets the same 409 as extend; cancel the renewal (or wait) first."""
+def test_freeze_must_not_overlap_next_subscription(client, today):
+    """A freeze moves end_date like extend, so it gets the same 409; cancel the renewal first."""
     group_id = _group()
     student_id = _student(group_id)
     first = _active(client, student_id, group_id)  # 2027-01-10 .. 2027-02-10
-    client.post(f"/api/football/subscriptions/{first['id']}/freeze", json={"reason": "a"}, headers=_HDR)
     assert _create(client, student_id, group_id, start_date="2027-02-10").status_code == 201
-    today(date(2027, 1, 15))
-    r = client.post(f"/api/football/subscriptions/{first['id']}/unfreeze", json={"reason": "b"}, headers=_HDR)
+    r = client.post(f"/api/football/subscriptions/{first['id']}/freeze",
+                    json={"from_date": "2027-01-15", "to_date": "2027-01-16", "reason": "b"}, headers=_HDR)
     assert r.status_code == 409 and r.get_json()["code"] == "SUBSCRIPTION_OVERLAP", r.get_json()
-    assert _sql("SELECT status FROM academy_subscriptions WHERE id = %s", (first["id"],))[0] == "frozen"
+    assert r.get_json()["field"] == "to_date"
+    assert repo.get_subscription(first["id"])["end_date"] == date(2027, 2, 10)
+    assert repo.get_subscription(first["id"])["events"][-1]["kind"] == "payment_confirmed"
 
 
 def test_legacy_subscriber_with_pending_renewal_keeps_subscribed(client, today):

@@ -287,8 +287,9 @@ _ACTIONS = {
     "confirm-payment": lambda sid, body: repo.confirm_payment(sid, body.get("actor")),
     "cancel": lambda sid, body: repo.cancel(sid, body.get("reason"), body.get("actor")),
     "extend": lambda sid, body: repo.extend(sid, body.get("days"), body.get("reason"), body.get("actor")),
-    "freeze": lambda sid, body: repo.freeze(sid, body.get("reason"), body.get("actor")),
-    "unfreeze": lambda sid, body: repo.unfreeze(sid, body.get("reason"), body.get("actor")),
+    "freeze": lambda sid, body: repo.freeze(
+        sid, _date(body, "from_date"), _date(body, "to_date"), body.get("reason"), body.get("actor")
+    ),
 }
 
 
