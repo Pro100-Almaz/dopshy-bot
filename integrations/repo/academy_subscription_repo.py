@@ -10,6 +10,7 @@ from datetime import date, timedelta
 
 import psycopg2.extras
 
+import config
 from integrations import academy_attachments
 from integrations.repo.postgres import _conn
 from integrations.repo.utils import normalize_phone, phone_variants
@@ -219,6 +220,48 @@ def add_months(d: date, months: int) -> date:
     return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
 
 
+RENEWAL_GRACE_BUSINESS_DAYS = 5
+
+
+def add_business_days(d: date, n: int) -> date:
+    """`n` working days (Mon–Fri) after `d`."""
+    # ponytail: Mon–Fri only, KZ public holidays are not excluded; add a holiday table if needed.
+    while n > 0:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            n -= 1
+    return d
+
+
+def _projected_start(cur, student_id: int | None, sport: str, pay_date: date, exclude_id: int | None = None
+                     ) -> tuple[date, bool]:
+    """(start, is_renewal) of a term paid on `pay_date` (spec §5.2).
+
+    A renewal paid early or within the grace (5 business days after the old end) starts on the old end;
+    otherwise the term starts on the payment date.
+    """
+    row = None
+    if student_id is not None:
+        cur.execute(
+            """
+            SELECT end_date FROM academy_subscriptions
+            WHERE user_id = %s AND sport = %s AND status = 'active' AND id IS DISTINCT FROM %s
+            ORDER BY end_date DESC LIMIT 1
+            """,
+            (student_id, sport, exclude_id),
+        )
+        row = cur.fetchone()
+    if row and pay_date <= add_business_days(row["end_date"], RENEWAL_GRACE_BUSINESS_DAYS):
+        return row["end_date"], True
+    return pay_date, False
+
+
+def projected_start(student_id: int | None, sport: str, pay_date: date) -> tuple[date, bool]:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            return _projected_start(cur, student_id, sport, pay_date)
+
+
 def display_state(status: str, end_date: date, freezes: list[dict] | None = None) -> str:
     if status != "active":
         return status
@@ -247,10 +290,15 @@ def quote(
     sport: str,
     type_id: int,
     discount_type_id: int | None,
-    start_date: date,
     custom_discount_amount: int | None = None,
+    student_id: int | None = None,
+    start_date: date | None = None,
 ) -> dict:
-    """Price from the catalog. Raises SubscriptionError(VALIDATION) on a bad type/discount."""
+    """Price from the catalog plus the term if paid today (renewal-aware for `student_id`).
+
+    `start_date` is the admin override only; the blueprint never passes it for anyone else.
+    Raises SubscriptionError(VALIDATION) on a bad type/discount.
+    """
     sub_type = _get("subscription_types", type_id, sport) if type_id is not None else None
     if not sub_type or not sub_type["is_active"]:
         raise _validation("type_id: subscription type not found or inactive.")
@@ -272,11 +320,16 @@ def quote(
     base = sub_type["price"]
     if custom_discount_amount is not None and custom_discount_amount > base:
         raise _validation(f"custom_discount_amount must be an integer 0..{base} (the base price).")
+    is_renewal = False
+    if start_date is None:
+        start_date, is_renewal = projected_start(student_id, sport, today())
     return {
         "base_price": base,
         "discount_amount": discount_amount,
         "final_price": max(base - discount_amount, 0),
+        "start_date": start_date,
         "end_date": add_months(start_date, sub_type["duration_months"]),
+        "is_renewal": is_renewal,
         "type_name": sub_type["name"],
         "duration_months": sub_type["duration_months"],
         "discount_name": discount_name,
@@ -284,16 +337,17 @@ def quote(
 
 
 def _insert_event(cur, subscription_id: int, kind: str, actor, days=None, reason=None, old_end=None, new_end=None,
-                  from_date=None, to_date=None):
+                  from_date=None, to_date=None, amount=None, payment_method=None):
     email, name = _actor(actor)
     cur.execute(
         """
         INSERT INTO academy_subscription_events
             (subscription_id, kind, days, reason, old_end_date, new_end_date, actor_email, actor_name,
-             from_date, to_date)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             from_date, to_date, amount, payment_method)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
-        (subscription_id, kind, days, reason, old_end, new_end, email, name, from_date, to_date),
+        (subscription_id, kind, days, reason, old_end, new_end, email, name, from_date, to_date, amount,
+         payment_method),
     )
 
 
@@ -374,28 +428,31 @@ def create_subscription(
     student_id: int,
     group_id: int,
     type_id: int,
-    start_date: date,
     payment_method: str,
     actor,
     discount_type_id: int | None = None,
     custom_discount_amount: int | None = None,
     custom_discount_reason: str | None = None,
-    end_date: date | None = None,
     comment: str | None = None,
+    start_date: date | None = None,
+    start_date_reason: str | None = None,
 ) -> dict:
+    """Create a pending_payment subscription with provisional dates (the term if paid today).
+
+    `start_date` is the admin-only override (the blueprint drops it for everyone else) for students
+    who already paid outside the system; it needs `start_date_reason` and survives confirmation.
+    """
     if payment_method not in PAYMENT_METHODS:
         raise _validation(f"payment_method must be one of {', '.join(PAYMENT_METHODS)}.")
     # The amount itself is validated in quote().
     custom_discount_reason = _reason(custom_discount_reason, field="custom_discount_reason") if custom_discount_amount is not None else None
+    if start_date is not None:
+        start_date_reason = _reason(start_date_reason, field="start_date_reason")
     if comment is not None and not comment.strip():
         comment = None  # an empty textarea means "no comment"
     if comment is not None and len(comment.strip()) > COMMENT_MAX:
         raise _validation(f"comment must be 1..{COMMENT_MAX} characters.")
-    price = quote(sport, type_id, discount_type_id, start_date, custom_discount_amount)
-    auto_end = price["end_date"]
-    end = end_date or auto_end
-    if end < start_date:
-        raise _validation("end_date must not be before start_date.")
+    price = quote(sport, type_id, discount_type_id, custom_discount_amount, start_date=start_date or today())
     email, name = _actor(actor)
 
     with _conn() as conn:
@@ -420,7 +477,19 @@ def create_subscription(
                 raise _validation("student_id: student is not in this sport; choose a group of this sport.")
             if not group_in_sport:
                 raise _validation("group_id: group not found in this sport.")
-            _check_overlap(cur, student_id, start_date, end)
+            cur.execute(
+                "SELECT 1 FROM academy_subscriptions WHERE user_id = %s AND sport = %s AND status = 'pending_payment'",
+                (student_id, sport),
+            )
+            if cur.fetchone():
+                raise SubscriptionError(
+                    "SUBSCRIPTION_OVERLAP", "The student already has a subscription waiting for payment.", 409
+                )
+            start = start_date
+            if start is None:
+                start, _ = _projected_start(cur, student_id, sport, today())
+            end = add_months(start, price["duration_months"])
+            _check_overlap(cur, student_id, start, end)
             if student["assigned_group_id"] != group_id:
                 cur.execute(
                     "UPDATE academy_users SET assigned_group_id = %s, updated_at = NOW() WHERE id = %s",
@@ -436,15 +505,17 @@ def create_subscription(
                 RETURNING id
                 """,
                 (
-                    sport, student_id, group_id, type_id, price["type_name"], price["duration_months"], start_date,
+                    sport, student_id, group_id, type_id, price["type_name"], price["duration_months"], start,
                     end, price["base_price"], price["discount_amount"], price["final_price"], price["discount_name"],
                     custom_discount_reason, payment_method, email, name,
                 ),
             )
             subscription_id = cur.fetchone()["id"]
             _insert_event(cur, subscription_id, "created", actor, new_end=end)
-            if end != auto_end:
-                _insert_event(cur, subscription_id, "dates_edited", actor, old_end=auto_end, new_end=end)
+            if start_date is not None:
+                # The reason marks the override: confirm_payment keeps these dates.
+                _insert_event(cur, subscription_id, "dates_edited", actor, reason=start_date_reason, new_end=end,
+                              from_date=start_date, to_date=end)
             if comment is not None:
                 _insert_comment(cur, student_id, comment, actor)
     recompute_subscribed(student_id)
@@ -498,18 +569,40 @@ def _transition(subscription_id: int, allowed: tuple[str, ...], apply, wrong_sta
     return get_subscription(subscription_id)
 
 
-def confirm_payment(subscription_id: int, actor) -> dict:
+def confirm_payment(subscription_id: int, actor, payment_method: str | None = None) -> dict:
+    """The money is taken (cash/terminal entered by the manager): the term is fixed from today (spec §5.2).
+
+    An admin start-date override (a 'dates_edited' event with a reason) keeps its dates.
+    """
+    if payment_method is not None and payment_method not in PAYMENT_METHODS:
+        raise _validation(f"payment_method must be one of {', '.join(PAYMENT_METHODS)}.")
+
     def apply(cur, row):
         email, _ = _actor(actor)
+        # Same student lock as create_subscription, so every overlap check of a student is serialized.
+        cur.execute("SELECT 1 FROM academy_users WHERE id = %s FOR UPDATE", (row["user_id"],))
+        cur.execute(
+            "SELECT 1 FROM academy_subscription_events "
+            "WHERE subscription_id = %s AND kind = 'dates_edited' AND reason IS NOT NULL LIMIT 1",
+            (row["id"],),
+        )
+        start, end = row["start_date"], row["end_date"]
+        if not cur.fetchone():
+            start, _ = _projected_start(cur, row["user_id"], row["sport"], today(), exclude_id=row["id"])
+            end = add_months(start, row["duration_months"])
+        _check_overlap(cur, row["user_id"], start, end, exclude_id=row["id"])
+        method = payment_method or row["payment_method"]
         cur.execute(
             """
             UPDATE academy_subscriptions
-            SET status = 'active', payment_confirmed_by_email = %s, payment_confirmed_at = NOW()
+            SET status = 'active', payment_confirmed_by_email = %s, payment_confirmed_at = NOW(),
+                start_date = %s, end_date = %s, payment_method = %s
             WHERE id = %s
             """,
-            (email, row["id"]),
+            (email, start, end, method, row["id"]),
         )
-        _insert_event(cur, row["id"], "payment_confirmed", actor)
+        _insert_event(cur, row["id"], "payment_confirmed", actor, old_end=row["end_date"], new_end=end,
+                      amount=row["final_price"], payment_method=method)
 
     # A cancelled subscription was never paid, so only active/frozen ones read as "already confirmed".
     return _transition(
@@ -632,7 +725,10 @@ def recompute_subscribed(user_id: int | None = None) -> None:
 
 
 def current_subscriptions(user_ids: list[int]) -> dict[int, dict]:
-    """Per student: the non-cancelled subscription covering today, else the latest-ending one."""
+    """Per student: the paid subscription running today, else the pending one, else the latest-ending one.
+
+    `pending_renewal` is the student's pending_payment subscription when it is not the current one.
+    """
     if not user_ids:
         return {}
     now = today()
@@ -640,14 +736,25 @@ def current_subscriptions(user_ids: list[int]) -> dict[int, dict]:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT DISTINCT ON (user_id) user_id, id, status, start_date, end_date, final_price
+                SELECT DISTINCT ON (user_id) user_id, id, status, start_date, end_date, final_price, payment_method
                 FROM academy_subscriptions
                 WHERE user_id = ANY(%s) AND status <> 'cancelled'
-                ORDER BY user_id, (start_date <= %s AND end_date >= %s) DESC, end_date DESC, id DESC
+                ORDER BY user_id, (status IN ('active', 'frozen') AND start_date <= %s AND end_date >= %s) DESC,
+                         status = 'pending_payment' DESC, end_date DESC, id DESC
                 """,
                 (list(user_ids), now, now),
             )
             rows = cur.fetchall()
+            cur.execute(
+                """
+                SELECT DISTINCT ON (user_id) user_id, id, final_price, payment_method, start_date, end_date
+                FROM academy_subscriptions
+                WHERE user_id = ANY(%s) AND status = 'pending_payment'
+                ORDER BY user_id, id DESC
+                """,
+                (list(user_ids),),
+            )
+            pending = {r["user_id"]: r for r in cur.fetchall()}
             cur.execute(
                 "SELECT * FROM academy_subscription_events WHERE subscription_id = ANY(%s) AND kind = 'frozen' "
                 "ORDER BY created_at, id",
@@ -666,9 +773,48 @@ def current_subscriptions(user_ids: list[int]) -> dict[int, dict]:
                     "start_date": r["start_date"],
                     "end_date": r["end_date"],
                     "final_price": r["final_price"],
+                    "payment_method": r["payment_method"],
                     "freezes": freezes,
                 }
+                renewal = pending.get(r["user_id"])
+                result[r["user_id"]]["pending_renewal"] = (
+                    {k: v for k, v in renewal.items() if k != "user_id"} if renewal and renewal["id"] != r["id"]
+                    else None
+                )
             return result
+
+
+def payments_log(sport: str, day: date) -> dict:
+    """Payments confirmed on `day` (Almaty) for the admin's end-of-day cash check, newest first."""
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT s.id AS subscription_id, s.user_id AS student_id, u.child_name AS student_name,
+                       u.parent_phone, g.group_name, s.type_name, s.status,
+                       COALESCE(e.amount, s.final_price) AS amount,
+                       COALESCE(e.payment_method, s.payment_method) AS payment_method,
+                       e.actor_name AS confirmed_by_name, s.payment_confirmed_by_email AS confirmed_by_email,
+                       s.payment_confirmed_at AS confirmed_at
+                FROM academy_subscriptions s
+                JOIN academy_users u ON u.id = s.user_id
+                LEFT JOIN academy_groups g ON g.id = s.group_id
+                LEFT JOIN LATERAL (
+                    SELECT amount, payment_method, actor_name FROM academy_subscription_events
+                    WHERE subscription_id = s.id AND kind = 'payment_confirmed'
+                    ORDER BY id DESC LIMIT 1
+                ) e ON TRUE
+                WHERE s.sport = %s AND (s.payment_confirmed_at AT TIME ZONE %s)::date = %s
+                ORDER BY s.payment_confirmed_at DESC, s.id DESC
+                """,
+                (sport, config.BOOKING_TIMEZONE, day),
+            )
+            payments = [dict(r) for r in cur.fetchall()]
+    totals = dict.fromkeys(PAYMENT_METHODS, 0)
+    for p in payments:
+        totals[p["payment_method"]] = totals.get(p["payment_method"], 0) + p["amount"]
+    totals["total"] = sum(p["amount"] for p in payments)
+    return {"payments": payments, "totals": totals}
 
 
 def current_subscription(user_id: int) -> dict | None:

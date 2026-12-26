@@ -32,19 +32,18 @@ def _subscribed(student_id: int) -> bool:
 def test_single_day_subscription_allows_next_day_renewal_only(client, today):
     group_id = _group()
     student_id = _student(group_id)
-    r = _create(client, student_id, group_id, start_date="2027-01-10", end_date="2027-01-10")
-    assert r.status_code == 201, r.get_json()
+    # Single-day subscriptions only exist in legacy data now (end_date is never read from the body).
+    first = _active(client, student_id, group_id)
+    _sql("UPDATE academy_subscriptions SET end_date = start_date WHERE id = %s", (first["id"],))  # 01-10..01-10
     # Next day is back-to-back, not an overlap.
     r = _create(client, student_id, group_id, start_date="2027-01-11")
     assert r.status_code == 201, r.get_json()
     # A long one ending exactly on the single day's start is back-to-back too.
     other = _student(group_id, phone="77010000702", name="EDGT other")
-    assert _create(client, other, group_id, start_date="2027-02-10", end_date="2027-02-10").status_code == 201
-    r = _create(client, other, group_id, start_date="2027-01-10", end_date="2027-02-10")
+    single = _active(client, other, group_id, start_date="2027-02-10")
+    _sql("UPDATE academy_subscriptions SET end_date = start_date WHERE id = %s", (single["id"],))
+    r = _create(client, other, group_id, start_date="2027-01-10")  # 01-10..02-10
     assert r.status_code == 201, r.get_json()
-    # But a single day inside an existing range overlaps.
-    r = _create(client, other, group_id, start_date="2027-01-20", end_date="2027-01-20")
-    assert r.status_code == 409 and r.get_json()["code"] == "SUBSCRIPTION_OVERLAP"
 
 
 def test_cancelled_confirmed_with_pending_renewal_is_not_subscribed(client, today):
@@ -80,7 +79,7 @@ def test_daily_recompute_expires_managed_but_not_legacy(client, today):
 def test_start_date_near_year_9999_is_422_not_500(client, today):
     group_id = _group()
     r = client.post("/api/football/subscriptions/quote",
-                    json={"type_id": _fs_month(), "start_date": "9999-12-15"}, headers=_HDR)
+                    json={"type_id": _fs_month(), "start_date": "9999-12-15", "actor_is_admin": True}, headers=_HDR)
     assert r.status_code == 422, r.status_code
     r = _create(client, _student(group_id), group_id, start_date="9999-12-15")
     assert r.status_code == 422, r.status_code
@@ -88,7 +87,7 @@ def test_start_date_near_year_9999_is_422_not_500(client, today):
 
 def test_extend_past_year_2100_is_422_not_500(client, today):
     group_id = _group()
-    sub = _active(client, _student(group_id), group_id, start_date="2100-11-01", end_date="2100-12-31")
+    sub = _active(client, _student(group_id), group_id, start_date="2100-12-30")  # ends 2101-01-30
     r = client.post(f"/api/football/subscriptions/{sub['id']}/extend", json={"days": 2, "reason": "x"}, headers=_HDR)
     assert r.status_code == 422 and r.get_json()["field"] == "days", r.get_json()
 
@@ -112,7 +111,7 @@ def test_catalog_price_beyond_int4_is_422_not_500(client):
 def test_out_of_range_bounds_are_422_with_field(client, today):
     group_id = _group()
     r = client.post("/api/football/subscriptions/quote",
-                    json={"type_id": _fs_month(), "start_date": "1899-12-31"}, headers=_HDR)
+                    json={"type_id": _fs_month(), "start_date": "1899-12-31", "actor_is_admin": True}, headers=_HDR)
     assert r.status_code == 422 and r.get_json()["field"] == "start_date"
     # A custom discount may not exceed the base price (1 месяц football = 28000 in the seed).
     r = _create(client, _student(group_id), group_id, custom_discount_amount=10**6, custom_discount_reason="x",

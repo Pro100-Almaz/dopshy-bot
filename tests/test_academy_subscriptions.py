@@ -233,11 +233,18 @@ def _fs_month() -> int:
     return _type_id("football", "1 месяц")
 
 
+def _onboarding(extra: dict) -> dict:
+    """An explicit start_date is the admin onboarding override (spec §5.2): add the flag and a reason."""
+    if "start_date" in extra and "actor_is_admin" not in extra:
+        extra = {"actor_is_admin": True, "start_date_reason": "onboarding", **extra}
+    return extra
+
+
 def _create(client, student_id, group_id, sport="football", **extra):
     body = {
         "student_id": student_id, "group_id": group_id, "type_id": _type_id(sport, "1 месяц")
         if sport == "football" else _type_id(sport, "Топтық"),
-        "start_date": "2027-01-10", "payment_method": "kaspi_terminal", "actor": _ACTOR, **extra,
+        "payment_method": "kaspi_terminal", "actor": _ACTOR, **_onboarding(extra),
     }
     return client.post(f"/api/{sport}/subscriptions", json=body, headers=_HDR)
 
@@ -257,9 +264,11 @@ def _quote(client, sport, body):
     return r.get_json()["data"]
 
 
-def test_quote_fs_one_month_28000(client):
-    q = _quote(client, "football", {"type_id": _fs_month(), "start_date": "2027-01-10"})
-    assert q == {"base_price": 28000, "discount_amount": 0, "final_price": 28000, "end_date": "2027-02-10"}
+def test_quote_fs_one_month_28000(client, today):
+    # A client start_date from a non-admin is ignored: the term is the one paid today (2027-01-10).
+    q = _quote(client, "football", {"type_id": _fs_month(), "start_date": "2027-03-01"})
+    assert q == {"base_price": 28000, "discount_amount": 0, "final_price": 28000, "start_date": "2027-01-10",
+                 "end_date": "2027-02-10", "is_renewal": False}
 
 
 def test_quote_box_child_group_30000(client):
@@ -279,9 +288,9 @@ def test_quote_with_discount_shows_base_discount_final(client):
     assert (q["base_price"], q["discount_amount"], q["final_price"]) == (28000, 5000, 23000)
 
 
-def test_end_date_auto_one_month(client):
+def test_end_date_auto_one_month(client, today):
     assert repo.add_months(date(2027, 1, 10), 1) == date(2027, 2, 10)
-    q = _quote(client, "football", {"type_id": _type_id("football", "3 месяца"), "start_date": "2027-01-10"})
+    q = _quote(client, "football", {"type_id": _type_id("football", "3 месяца")})
     assert q["end_date"] == "2027-04-10" and q["final_price"] == 75000
 
 
@@ -306,13 +315,10 @@ def test_create_starts_pending_payment_and_logs_created(client, today):
     assert _sql("SELECT text, author_email FROM academy_student_comments WHERE user_id = %s",
                 (student_id,)) == ("first month", "m@x.kz")
 
-    # A manually edited end date is logged as dates_edited.
+    # The end date is never read from the body (a manager cannot edit it).
     other = _student(group_id, phone="+77010000002", name="SUBT kid2")
     sub = _create(client, other, group_id, end_date="2027-02-15").get_json()["data"]["subscription"]
-    assert sub["end_date"] == "2027-02-15"
-    edited = sub["events"][1]
-    assert (edited["kind"], edited["old_end_date"], edited["new_end_date"]) == (
-        "dates_edited", "2027-02-10", "2027-02-15")
+    assert sub["end_date"] == "2027-02-10" and [e["kind"] for e in sub["events"]] == ["created"]
 
     listed = client.get(f"/api/football/students/{student_id}/subscriptions", headers=_HDR).get_json()["data"]["subscriptions"]
     assert len(listed) == 1 and listed[0]["events"][0]["kind"] == "created"
@@ -326,7 +332,6 @@ def test_create_validation_errors(client, today):
     student_id = _student(group_id)
     assert _create(client, student_id, group_id, payment_method="bitcoin").status_code == 422
     assert _create(client, student_id, group_id, start_date="10.01.2027").status_code == 422
-    assert _create(client, student_id, group_id, end_date="2027-01-01").status_code == 422
     assert _create(client, 999999, group_id).status_code == 404
     assert _create(client, student_id, _group("boxing")).status_code == 422
     # A boxing student cannot get a football subscription.
@@ -371,16 +376,27 @@ def test_custom_discount_admin_only_with_reason(client, today):
 def test_overlap_rejected_409(client, today):
     group_id = _group()
     student_id = _student(group_id)
-    assert _create(client, student_id, group_id).status_code == 201
+    first = _active(client, student_id, group_id)
     r = _create(client, student_id, group_id, start_date="2027-02-01")
     assert r.status_code == 409 and r.get_json()["code"] == "SUBSCRIPTION_OVERLAP"
     # Back-to-back renewal (start on the previous end date) is allowed.
-    assert _create(client, student_id, group_id, start_date="2027-02-10").status_code == 201
+    r = _create(client, student_id, group_id, start_date="2027-02-10")
+    assert r.status_code == 201
+    renewal = r.get_json()["data"]["subscription"]["id"]
     # A cancelled subscription no longer blocks its dates.
-    sub_id = _sql("SELECT id FROM academy_subscriptions WHERE user_id = %s AND start_date = '2027-01-10'",
-                  (student_id,))[0]
-    client.post(f"/api/football/subscriptions/{sub_id}/cancel", json={"reason": "mistake"}, headers=_HDR)
-    assert _create(client, student_id, group_id, start_date="2027-01-12", end_date="2027-02-10").status_code == 201
+    for sub_id in (first["id"], renewal):
+        client.post(f"/api/football/subscriptions/{sub_id}/cancel", json={"reason": "mistake"}, headers=_HDR)
+    assert _create(client, student_id, group_id, start_date="2027-01-12").status_code == 201
+
+
+def test_second_pending_subscription_is_409_without_field(client, today):
+    group_id = _group()
+    student_id = _student(group_id)
+    assert _create(client, student_id, group_id).status_code == 201
+    # Even dates far away: one subscription waits for payment at a time.
+    r = _create(client, student_id, group_id, start_date="2027-06-01")
+    body = r.get_json()
+    assert r.status_code == 409 and body["code"] == "SUBSCRIPTION_OVERLAP" and "field" not in body
 
 
 def test_create_reassigns_group(client, today):
@@ -413,15 +429,15 @@ def test_confirm_payment_activates_and_sets_subscribed(client, today):
 
 def test_extend_two_days(client, today):
     group_id = _group()
-    sub = _active(client, _student(group_id), group_id, end_date="2027-01-31")
+    sub = _active(client, _student(group_id), group_id)
     r = client.post(f"/api/football/subscriptions/{sub['id']}/extend",
                     json={"days": 2, "reason": "болел", "actor": _ADMIN}, headers=_HDR)
     assert r.status_code == 200, r.get_json()
     data = r.get_json()["data"]["subscription"]
-    assert data["end_date"] == "2027-02-02"
+    assert data["end_date"] == "2027-02-12"
     event = data["events"][-1]
     assert (event["kind"], event["days"], event["reason"], event["old_end_date"], event["new_end_date"]) == (
-        "extended", 2, "болел", "2027-01-31", "2027-02-02")
+        "extended", 2, "болел", "2027-02-10", "2027-02-12")
 
 
 def test_extend_requires_reason(client, today):
@@ -611,7 +627,9 @@ def test_students_list_new_fields_and_archived_filter(client, today):
     assert active_id in listed and archived_id not in listed
     current = listed[active_id]["current_subscription"]
     assert current == {"id": sub["id"], "status": "pending_payment", "display_state": "pending_payment",
-                       "start_date": "2027-01-10", "end_date": "2027-02-10", "final_price": 28000, "freezes": []}
+                       "start_date": "2027-01-10", "end_date": "2027-02-10", "final_price": 28000,
+                       "payment_method": "kaspi_terminal", "freezes": []}
+    assert listed[active_id]["pending_renewal"] is None
     assert {"parent_name", "child_birth_date", "archived_at"} <= set(listed[active_id])
 
     archived = {s["id"]: s for s in

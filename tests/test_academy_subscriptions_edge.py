@@ -86,7 +86,9 @@ def _fs_month() -> int:
 
 
 def _create(client, student_id, group_id, **extra):
-    body = {"student_id": student_id, "group_id": group_id, "type_id": _fs_month(), "start_date": "2027-01-10",
+    if "start_date" in extra and "actor_is_admin" not in extra:  # the admin onboarding override (spec §5.2)
+        extra = {"actor_is_admin": True, "start_date_reason": "onboarding", **extra}
+    body = {"student_id": student_id, "group_id": group_id, "type_id": _fs_month(),
             "payment_method": "cash", "actor": _ACTOR, **extra}
     return client.post("/api/football/subscriptions", json=body, headers=_HDR)
 

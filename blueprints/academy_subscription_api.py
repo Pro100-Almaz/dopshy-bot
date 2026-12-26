@@ -213,6 +213,14 @@ def _custom_discount(body: dict) -> int | None:
     return amount
 
 
+def _admin_start_date(body: dict) -> date | None:
+    """The term counts from the payment date (spec §5.2); only an admin may set the start (onboarding).
+
+    A start_date from anyone else is dropped silently, like the price fields.
+    """
+    return _date(body, "start_date", required=False) if body.get("actor_is_admin") is True else None
+
+
 @academy_subscription_api.post("/api/<string:sport>/subscriptions/quote")
 def quote_subscription(sport: str):
     if err := _bad_sport(sport):
@@ -224,10 +232,12 @@ def quote_subscription(sport: str):
             sport,
             _opt_int(body, "type_id"),
             _opt_int(body, "discount_type_id"),
-            _date(body, "start_date"),
             _custom_discount(body),
+            student_id=_opt_int(body, "student_id"),
+            start_date=_admin_start_date(body),
         )
-        return {k: result[k] for k in ("base_price", "discount_amount", "final_price", "end_date")}
+        keys = ("base_price", "discount_amount", "final_price", "start_date", "end_date", "is_renewal")
+        return {k: result[k] for k in keys}
 
     return _repo_call(run)
 
@@ -242,22 +252,22 @@ def create_subscription(sport: str):
         for key in ("student_id", "group_id", "type_id"):
             if _opt_int(body, key) is None:
                 raise repo.SubscriptionError("VALIDATION", f"{key} is required.", 422)
-        for key in ("comment", "custom_discount_reason"):
+        for key in ("comment", "custom_discount_reason", "start_date_reason"):
             if body.get(key) is not None and not isinstance(body[key], str):
                 raise repo.SubscriptionError("VALIDATION", f"{key} must be a string.", 422)
-        # Price fields (base_price, final_price, discount_amount) are never read from the body.
+        # Price fields (base_price, final_price, discount_amount) and end_date are never read from the body.
         return {"subscription": repo.create_subscription(
             sport,
             student_id=body["student_id"],
             group_id=body["group_id"],
             type_id=body["type_id"],
-            start_date=_date(body, "start_date"),
+            start_date=_admin_start_date(body),
+            start_date_reason=body.get("start_date_reason"),
             payment_method=body.get("payment_method"),
             actor=body.get("actor"),
             discount_type_id=_opt_int(body, "discount_type_id"),
             custom_discount_amount=_custom_discount(body),
             custom_discount_reason=body.get("custom_discount_reason"),
-            end_date=_date(body, "end_date", required=False),
             comment=body.get("comment"),
         )}
 
@@ -284,7 +294,7 @@ def list_subscriptions(sport: str):
 
 
 _ACTIONS = {
-    "confirm-payment": lambda sid, body: repo.confirm_payment(sid, body.get("actor")),
+    "confirm-payment": lambda sid, body: repo.confirm_payment(sid, body.get("actor"), body.get("payment_method")),
     "cancel": lambda sid, body: repo.cancel(sid, body.get("reason"), body.get("actor")),
     "extend": lambda sid, body: repo.extend(sid, body.get("days"), body.get("reason"), body.get("actor")),
     "freeze": lambda sid, body: repo.freeze(
@@ -390,3 +400,18 @@ def patch_client(sport: str, phone: str):
     body = _body()
     fields = {k: body[k] for k in ("parent_name", "new_phone") if k in body}
     return _repo_call(repo.update_client, sport, phone, body.get("actor"), **fields)
+
+
+# ---------------------------------------------------------------- cash log
+
+
+@academy_subscription_api.get("/api/<string:sport>/payments-log")
+def payments_log(sport: str):
+    """Payments entered on one Almaty day (default today) with totals per method, for the admin's cash check."""
+    if err := _bad_sport(sport):
+        return err
+    try:
+        day = _date(dict(request.args), "date", required=False) or repo.today()
+    except repo.SubscriptionError as exc:
+        return _exc(exc)
+    return _ok(_serialize_deep(repo.payments_log(sport, day)))

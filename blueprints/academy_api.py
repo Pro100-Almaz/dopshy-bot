@@ -460,8 +460,10 @@ def list_students(sport: str):
     students = []
     for row in rows:
         student = _student(row)
-        sub = current.get(row["id"])
+        sub = dict(current.get(row["id"]) or {})
+        renewal = sub.pop("pending_renewal", None)
         student["current_subscription"] = _serialize(sub) if sub else None
+        student["pending_renewal"] = _serialize(renewal) if renewal else None
         students.append(student)
     return _ok({"students": students})
 

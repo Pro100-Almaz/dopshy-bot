@@ -36,9 +36,9 @@ def test_create_month_end_via_api_and_three_months_into_leap_feb(client, today):
     assert r.status_code == 201 and r.get_json()["data"]["subscription"]["end_date"] == "2027-02-28"
     three = _sql("SELECT id FROM academy_subscription_types WHERE sport='football' AND name='3 месяца'")[0]
     r = client.post("/api/football/subscriptions/quote",
-                    json={"type_id": three, "start_date": "2027-11-30"}, headers=_HDR)
+                    json={"type_id": three, "start_date": "2027-11-30", "actor_is_admin": True}, headers=_HDR)
     assert r.get_json()["data"] == {"base_price": 75000, "discount_amount": 0, "final_price": 75000,
-                                    "end_date": "2028-02-29"}
+                                    "start_date": "2027-11-30", "end_date": "2028-02-29", "is_renewal": False}
     assert repo.add_months(repo.date(2027, 12, 31), 2) == repo.date(2028, 2, 29)
     assert repo.add_months(repo.date(2027, 3, 31), 1) == repo.date(2027, 4, 30)
 
@@ -46,11 +46,12 @@ def test_create_month_end_via_api_and_three_months_into_leap_feb(client, today):
 def test_bad_dates_rejected(client, today):
     group_id = _group()
     student_id = _student(group_id)
-    for bad in ("2027-02-30", "10.01.2027", 20270110, ""):
+    for bad in ("2027-02-30", "10.01.2027", 20270110):
         r = _create(client, student_id, group_id, start_date=bad)
         assert r.status_code == 422 and r.get_json()["field"] == "start_date", bad
-    r = _create(client, student_id, group_id, end_date="2027-01-09")
-    assert r.status_code == 422 and r.get_json()["field"] == "end_date"
+    # The admin override needs a reason.
+    r = _create(client, student_id, group_id, start_date="2027-01-01", start_date_reason="  ")
+    assert r.status_code == 422 and r.get_json()["field"] == "start_date_reason"
 
 
 def test_extend_rejects_out_of_range_and_string_days(client, today):
@@ -92,7 +93,7 @@ def test_overlap_counts_pending_but_not_cancelled(client, today):
     student_id = _student(group_id)
     first = _create(client, student_id, group_id).get_json()["data"]["subscription"]["id"]  # pending
     r = _create(client, student_id, group_id, start_date="2027-02-01")
-    assert r.status_code == 409 and r.get_json()["field"] == "start_date"
+    assert r.status_code == 409 and r.get_json()["code"] == "SUBSCRIPTION_OVERLAP"
     client.post(f"/api/football/subscriptions/{first}/cancel", json={"reason": "ошибка"}, headers=_HDR)
     assert _create(client, student_id, group_id, start_date="2027-02-01").status_code == 201
 
@@ -100,7 +101,8 @@ def test_overlap_counts_pending_but_not_cancelled(client, today):
 def test_zero_length_subscription_still_blocks_same_dates(client, today):
     group_id = _group()
     student_id = _student(group_id)
-    assert _create(client, student_id, group_id, end_date="2027-01-10").status_code == 201
+    first = _active(client, student_id, group_id)
+    _sql("UPDATE academy_subscriptions SET end_date = start_date WHERE id = %s", (first["id"],))  # legacy data
     # A second subscription over the same day (or covering it) must be a 409.
     assert _create(client, student_id, group_id).status_code == 409
 
