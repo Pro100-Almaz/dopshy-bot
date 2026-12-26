@@ -1360,7 +1360,7 @@ def _finalize(monkeypatch, booking_id, token, date, lang="ru"):
     """Run the bot's real finalization step, then agree to the offer.
 
     "Подтверждаю" only holds the slot and asks for consent; the invoice comes
-    from the client's "✅ Согласен" — so that is the reply returned here.
+    after "✅ Согласен" and "✅ Да" (this number) — that reply is returned here.
     """
     from handlers import llm_booking_flow as flow_mod
     from integrations import consent_flow
@@ -1376,7 +1376,9 @@ def _finalize(monkeypatch, booking_id, token, date, lang="ru"):
         draft, chat_id="7770001:87001234567", phone="87001234567", lang=lang)
     assert config.OFFER_URL in prompt, "the consent question comes first"
     assert _invoice_count() == 0, "no invoice before consent"
-    return consent_flow.handle_message("87001234567", "✅ Согласен" if lang == "ru" else "✅ Келісемін")
+    consent_flow.handle_message("87001234567", "✅ Согласен" if lang == "ru" else "✅ Келісемін")
+    # The bot always confirms the invoice number before billing it (ТЗ item 6).
+    return consent_flow.handle_message("87001234567", "✅ Да" if lang == "ru" else "✅ Иә")
 
 
 def test_bot_failed_send_cancels_the_booking_and_tells_the_client(apipay_on,

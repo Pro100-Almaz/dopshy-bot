@@ -19,16 +19,18 @@ Every path that wants money goes through here:
 
     ❌ Жоқ / no answer in CONSENT_TTL_SECONDS → bookings cancelled, nothing billed
     ✅ Келісемін → consent_at / channel / versions saved on every booking, then
-                   the PAYMENT number (the contact number is `phone`):
-                     the one the manager entered            → used as is
-                     else customers.kaspi_phone (last time) → "same number?"
-                     else                                   → the WhatsApp number
+                   the PAYMENT number is ALWAYS confirmed first (the contact
+                   number stays `phone`): "Отправить счёт на этот номер X? Если
+                   Kaspi на другом номере — напишите его", X = customers.kaspi_phone
+                   (last time) or else the WhatsApp number (a foreign WhatsApp
+                   number → just "write the number"). «Да» bills X; a typed
+                   number bills that number.
     payment number checked in Kaspi (ensure_kaspi_client)
       found      → `issue_invoice`: awaiting_payment + invoice sent; the number
                    is saved on the booking and the client's profile
       not found  → "Бұл нөмірде Kaspi табылмады… қай нөмірге жіберейін?" — the
                    typed number is format-checked (a bad format is re-asked and
-                   not counted) and tried; at most KASPI_PHONE_MAX_RETRIES asks
+                   not counted) and tried; exactly one such retry ask
       still none, or the check itself failed
                  → `switch_to_link`: «Администратор сізбен байланысады», the
                    admin is alerted, the client also gets the Kaspi payment link
@@ -71,6 +73,10 @@ REASON_DECLINED = "consent_declined"
 REASON_EXPIRED = "consent_expired"
 REASON_BOOKING_DECLINED = "booking_declined"
 
+# Owner's rule (ТЗ item 6): a number without Kaspi gets exactly one more ask,
+# then the admin takes over.
+_KASPI_RETRY_ASKS = 1
+
 # Why the client is paying by link, as shown to them and to the admin.
 _LINK_REASONS = {
     "no_kaspi": "На номере {phone} не найден Kaspi — счёт выставить нельзя.",
@@ -112,8 +118,8 @@ T = {
     "btn_yes": {"kk": "✅ Келісемін", "ru": "✅ Согласен"},
     "btn_no": {"kk": "❌ Жоқ", "ru": "❌ Нет"},
     "same_number": {
-        "kk": "Шотты өткендегідей {phone} нөміріне жіберейін бе?",
-        "ru": "Отправить счёт, как в прошлый раз, на номер {phone}?",
+        "kk": "Kaspi шотын осы нөмірге жіберейік пе: {phone}? Kaspi нөміріңіз басқа болса, соны жазыңыз.",
+        "ru": "Отправить счёт на этот номер {phone}? Если Kaspi на другом номере — напишите его.",
     },
     "btn_same_yes": {"kk": "✅ Иә", "ru": "✅ Да"},
     "btn_same_no": {"kk": "❌ Басқа нөмір", "ru": "❌ Другой номер"},
@@ -645,7 +651,7 @@ def alert_admin_link(rows: list[dict], client_phone: str | None, payment_phone: 
                      reason: str, amount, via_dialog: bool = False) -> str:
     """The admin's half of a link payment: what happened and what to do."""
     what = (f"Kaspi не найден ни на одном из номеров клиента "
-            f"(спрошено {config.KASPI_PHONE_MAX_RETRIES} раз)"
+            f"(проверено {_KASPI_RETRY_ASKS + 1} номера)"
             if reason == "no_kaspi" and via_dialog else
             "на номере для оплаты нет Kaspi"
             if reason == "no_kaspi" else
@@ -850,7 +856,7 @@ def _try_number(req: dict, number: str) -> str:
         logger.error("[CONSENT] Проверка номера %s в Kaspi не удалась: %s", number, exc)
         reason = "check_failed"
 
-    if reason == "no_kaspi" and req["kaspi_retries"] < config.KASPI_PHONE_MAX_RETRIES:
+    if reason == "no_kaspi" and req["kaspi_retries"] < _KASPI_RETRY_ASKS:
         # Ask for another number; the slot stays held meanwhile.
         _set_step(req["id"], "new_number", kaspi_retries=req["kaspi_retries"] + 1)
         return _t("no_kaspi_ask", lang)
@@ -932,31 +938,26 @@ def handle_message(phone: str, text: str) -> str | None:
         with _conn() as conn:
             with conn.cursor() as cur:
                 record_consent(cur, req["booking_ids"], req["consent_channel"])
-        if req.get("kaspi_phone"):
-            # The manager entered the payment number with the booking.
-            return _try_number(req, req["kaspi_phone"])
-        suggested = parse_phone(last_kaspi_phone(req["phone"]) or "")
-        own = parse_phone(req["phone"])
-        if suggested and suggested != own:
-            _set_step(req["id"], "same_number", from_steps=("offer",),
-                      suggested_phone=suggested)
-            return _ask_same_number(req, suggested)
-        if own is None:
+        # Never bill silently: the client confirms (or corrects) the number.
+        suggested = parse_phone(last_kaspi_phone(req["phone"]) or "") or parse_phone(req["phone"])
+        if suggested is None:
             # A foreign WhatsApp number can never be billed in Kaspi: ask.
             _set_step(req["id"], "new_number", from_steps=("offer",))
             return _t("ask_number", lang)
-        return _try_number(req, own)
+        _set_step(req["id"], "same_number", from_steps=("offer",), suggested_phone=suggested)
+        return _ask_same_number(req, suggested)
 
     if step == "same_number":
+        # A typed number wins over the words around it ("нет, 8701…").
+        typed = parse_phone(text)
+        if typed:
+            return _try_number(req, typed)
         answer = parse_answer(text, same_number=True)
         if answer == "yes":
             return _try_number(req, req["suggested_phone"])
         if answer == "no":
             _set_step(req["id"], "new_number", from_steps=("same_number",))
             return _t("ask_number", lang)
-        typed = parse_phone(text)
-        if typed:
-            return _try_number(req, typed)
         return _ask_same_number(req, req["suggested_phone"])
 
     # step == "new_number"

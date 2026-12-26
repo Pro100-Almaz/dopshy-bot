@@ -192,10 +192,6 @@ CONSENT_TEXT_VERSION: str = os.getenv("CONSENT_TEXT_VERSION", "v2")
 REFUND_WINDOW_HOURS: int = int(os.getenv("REFUND_WINDOW_HOURS", "48"))
 # How long a slot is held (state awaiting_consent) while the client answers.
 CONSENT_TTL_SECONDS: int = int(os.getenv("CONSENT_TTL_SECONDS", "1800"))  # 30 minutes
-# Payment number without Kaspi: the bot asks for another number at most this
-# many times; after that (or when the Kaspi check itself fails) it falls back
-# to the payment link below.
-KASPI_PHONE_MAX_RETRIES: int = int(os.getenv("KASPI_PHONE_MAX_RETRIES", "2"))
 # Payment number without Kaspi (or the check failing): the client gets the
 # Kaspi payment link (KASPI_PAYMENT_URL), an admin is alerted to confirm the
 # payment by its receipt, and the slot is held this long meanwhile.

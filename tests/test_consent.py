@@ -240,7 +240,8 @@ def test_five_bot_bookings_raise_no_invoice_before_consent(apipay, monkeypatch):
     assert apipay["checked"] == [], "nor is the number even checked"
 
     for phone, bid in zip(phones, bids):
-        reply = _say("✅ Келісемін", phone)
+        _say("✅ Келісемін", phone)
+        reply = _say("✅ Да", phone)
         assert "отправлен в Kaspi" in reply
         row = _row(bid)
         assert row["state"] == "awaiting_payment"
@@ -291,7 +292,8 @@ def test_number_without_kaspi_asks_for_another_and_bills_it(apipay, monkeypatch)
     apipay["no_kaspi"].add(_WA)
     bid, _ = _confirm(monkeypatch, "2027-09-12", lang="kk")
 
-    reply = _say("✅ Келісемін")
+    _say("✅ Келісемін")
+    reply = _say("✅ Иә")
     assert reply == ("Бұл нөмірде Kaspi табылмады. Төлем шотын қай нөмірге жіберейін? "
                      "Нөмірді +7 7XX XXX XX XX форматында жазыңыз.")
     assert _state(bid) == "awaiting_consent", "the slot stays held meanwhile"
@@ -307,26 +309,29 @@ def test_number_without_kaspi_asks_for_another_and_bills_it(apipay, monkeypatch)
 
 
 def test_bad_format_is_re_asked_without_counting(apipay, monkeypatch):
-    apipay["no_kaspi"].update({_WA, _OTHER})
+    apipay["no_kaspi"].add(_WA)
     _confirm(monkeypatch, "2027-09-20")
-    _say("✅ Согласен")                                 # WhatsApp number: ask #1
-    assert "Kaspi не найден" in _say(_OTHER)           # typed, no Kaspi: ask #2
+    _say("✅ Согласен")
+    assert "Kaspi не найден" in _say("✅ Да")          # WhatsApp number: the one retry ask
 
     for junk in ("12345", "не знаю", "+1 202 555 0100"):
         assert "Не удалось распознать номер" in _say(junk)
-    assert consent_flow.get_active_request(_WA)["kaspi_retries"] == 2
+    assert consent_flow.get_active_request(_WA)["kaspi_retries"] == 1
 
-    assert "отправлен в Kaspi" in _say(_THIRD), "the last allowed number still works"
+    assert "отправлен в Kaspi" in _say(_THIRD), "the retry number still works"
     assert apipay["created"][0]["phone"] == _THIRD
 
 
-def test_after_two_asks_admin_is_alerted_and_the_link_sent(apipay, monkeypatch, outbox):
-    apipay["no_kaspi"].update({_WA, _OTHER, _THIRD})
+def test_one_retry_then_admin(apipay, monkeypatch, outbox):
+    """Item 6: the number has no Kaspi → exactly one more ask; the second
+    number without Kaspi → the admin takes over and the client is told."""
+    apipay["no_kaspi"].update({_WA, _OTHER})
     bid, _ = _confirm(monkeypatch, "2027-09-21", lang="kk")
-    assert "қай нөмірге" in _say("✅ Келісемін")      # ask #1
-    assert "қай нөмірге" in _say(_OTHER)               # ask #2
+    _say("✅ Келісемін")
+    assert "қай нөмірге" in _say("✅ Иә")              # the one retry ask
+    assert consent_flow.get_active_request(_WA)["kaspi_retries"] == 1
 
-    reply = _say(_THIRD)
+    reply = _say(_OTHER)
 
     assert "Администратор сізбен байланысады" in reply
     assert config.KASPI_PAYMENT_URL in reply and "10 000₸" in reply
@@ -336,8 +341,9 @@ def test_after_two_asks_admin_is_alerted_and_the_link_sent(apipay, monkeypatch, 
     assert row["consent_at"] is not None
     alert = _to(outbox, _ADMIN)
     assert len(alert) == 1 and "ни на одном из номеров" in alert[0][2]
+    assert "проверено 2 номера" in alert[0][2]
     assert "Свяжитесь с клиентом" in alert[0][2]
-    assert "+7 747 999 88 77" in alert[0][2] and "+7 700 123 45 67" in alert[0][2]
+    assert "+7 707 111 22 33" in alert[0][2] and "+7 700 123 45 67" in alert[0][2]
     assert consent_flow.get_active_request(_WA) is None, "the dialog is over"
 
 
@@ -348,6 +354,7 @@ def test_kaspi_number_is_remembered_for_a_whatsapp_only_client(apipay, monkeypat
     apipay["no_kaspi"].add(_WA)
     _confirm(monkeypatch, "2027-09-22")
     _say("✅ Согласен")
+    _say("✅ Да")
     _say(_OTHER)
 
     assert _customer_kaspi(_WA) == _OTHER
@@ -361,7 +368,8 @@ def test_failed_kaspi_check_also_falls_back_to_the_link(apipay, monkeypatch, out
                         lambda phone: (_ for _ in ()).throw(apipay_client.ApiPayError("timeout")))
     bid, _ = _confirm(monkeypatch, "2027-09-13", lang="kk")
 
-    reply = _say("✅ Келісемін")
+    _say("✅ Келісемін")
+    reply = _say("✅ Иә")
 
     assert config.KASPI_PAYMENT_URL in reply and "Администратор сізбен байланысады" in reply
     assert _row(bid)["payment_method"] == "link"
@@ -389,7 +397,7 @@ def test_previous_kaspi_number_is_offered_and_used(apipay, monkeypatch):
     bid, _ = _confirm(monkeypatch, "2027-09-15", lang="kk")
 
     reply = json.loads(_say("✅ Келісемін"))
-    assert "өткендегідей +7 707 111 22 33" in reply["body"]["text"]
+    assert "Kaspi шотын осы нөмірге жіберейік пе: +7 707 111 22 33?" in reply["body"]["text"]
 
     assert "жіберілді" in _say("✅ Иә")
     assert apipay["created"][0]["phone"] == _OTHER
@@ -405,6 +413,80 @@ def test_previous_number_declined_asks_for_a_new_one(apipay, monkeypatch):
     assert "отправлен в Kaspi" in _say(_THIRD)
     assert apipay["created"][0]["phone"] == _THIRD
     assert _customer_kaspi(_WA) == _THIRD
+
+
+# ---------------------------------------------------------------------------
+# Item 6: the invoice number is confirmed before EVERY bot invoice
+# ---------------------------------------------------------------------------
+
+_KASPI2 = "87015554433"
+
+
+@pytest.mark.no_db
+def test_same_number_question_wording_ru_kk():
+    ru = json.loads(consent_flow._ask_same_number({"lang": "ru"}, "87001234567"))
+    assert "Отправить счёт на этот номер +7 700 123 45 67?" in ru["body"]["text"]
+    assert "напишите его" in ru["body"]["text"]
+    kk = json.loads(consent_flow._ask_same_number({"lang": "kk"}, "87001234567"))
+    assert "Kaspi шотын осы нөмірге жіберейік пе: +7 700 123 45 67?" in kk["body"]["text"]
+    assert "соны жазыңыз" in kk["body"]["text"]
+    for msg in (ru, kk):
+        assert len(msg["action"]["buttons"]) == 2
+
+
+def test_whatsapp_number_is_offered_before_any_invoice(apipay, monkeypatch):
+    bid, _ = _confirm(monkeypatch, "2027-09-24")
+
+    reply = json.loads(_say("✅ Согласен"))
+
+    assert "Отправить счёт на этот номер +7 700 123 45 67?" in reply["body"]["text"]
+    assert apipay["created"] == [] and apipay["checked"] == []
+    assert _state(bid) == "awaiting_consent"
+
+    assert "отправлен в Kaspi" in _say("✅ Да")
+    assert apipay["created"] == [{"phone": _WA, "amount": 10000}]
+    assert _state(bid) == "awaiting_payment"
+    assert _customer_kaspi(_WA) == _WA
+
+
+@pytest.mark.parametrize("answer", ["+7 701 555 44 33", "нет, 87015554433"])
+def test_client_types_other_number_at_the_question(apipay, monkeypatch, answer):
+    bid, _ = _confirm(monkeypatch, "2027-09-25")
+    _say("✅ Согласен")
+
+    assert "отправлен в Kaspi" in _say(answer)
+
+    assert apipay["created"] == [{"phone": _KASPI2, "amount": 10000}]
+    row = _row(bid)
+    assert row["kaspi_phone"] == _KASPI2 and row["phone"] == _WA
+    assert _customer_kaspi(_WA) == _KASPI2
+
+
+def test_stored_kaspi_phone_is_prefilled_next_time(apipay, monkeypatch):
+    _customer(_WA, kaspi=_KASPI2)
+    _confirm(monkeypatch, "2027-09-26")
+    reply = json.loads(_say("✅ Согласен"))
+    assert "+7 701 555 44 33" in reply["body"]["text"]
+    assert apipay["created"] == []
+
+
+def test_prefill_equal_to_whatsapp_still_asks(apipay, monkeypatch):
+    _customer(_WA, kaspi=_WA)
+    bid, _ = _confirm(monkeypatch, "2027-09-27")
+    reply = json.loads(_say("✅ Согласен"))
+    assert "+7 700 123 45 67" in reply["body"]["text"]
+    assert apipay["created"] == [] and _state(bid) == "awaiting_consent"
+
+
+def test_customer_api_exposes_kaspi_phone(api, apipay, monkeypatch):
+    bid, _ = _confirm(monkeypatch, "2027-09-28")
+    _say("✅ Согласен")
+    _say(_KASPI2)
+
+    customer = api.get(f"/api/manager/customers?phone={_WA}", headers=_HDR).get_json()["data"]
+    assert customer["kaspi_phone"] == _KASPI2 and customer["phone"] == _WA
+    card = api.get(f"/api/manager/bookings/{bid}", headers=_HDR).get_json()["data"]
+    assert card["kaspi_phone"] == _KASPI2
 
 
 # ---------------------------------------------------------------------------
@@ -839,8 +921,8 @@ def test_admin_bills_a_corrected_number_after_the_link(api, apipay, monkeypatch,
     apipay["no_kaspi"].update({_WA, _OTHER})
     bid, _ = _confirm(monkeypatch, "2027-10-10")
     _say("✅ Согласен")
-    _say(_OTHER)
-    _say(_OTHER)                                       # 2 asks used up → link
+    _say("✅ Да")
+    _say(_OTHER)                                       # the retry used up → link
     outbox.clear()
 
     r = api.post(f"/api/manager/bookings/{bid}/invoice", json={"kaspi_phone": _THIRD},
@@ -872,17 +954,17 @@ def test_admin_alert_template_has_three_variables(apipay, monkeypatch, outbox):
     exactly three (reason, client, booking) into a long fixed text."""
     monkeypatch.setattr(config, "WA_TEMPLATES", {**config.WA_TEMPLATES,
                                                  "admin_alert": "dopsy_admin_alert"})
-    apipay["no_kaspi"].update({_WA, _OTHER, _THIRD})
+    apipay["no_kaspi"].update({_WA, _OTHER})
     _confirm(monkeypatch, "2027-10-20")
     _say("✅ Согласен")
+    _say("✅ Да")
     _say(_OTHER)
-    _say(_THIRD)
 
     (to, kind, name, params), = _to(outbox, _ADMIN)
     assert kind == "template" and name == "dopsy_admin_alert"
     reason, client, booking = params
     assert "ни на одном из номеров" in reason
-    assert "+7 700 123 45 67" in client and "+7 747 999 88 77" in client
+    assert "+7 700 123 45 67" in client and "+7 707 111 22 33" in client
     assert "поле 1" in booking
 
 
