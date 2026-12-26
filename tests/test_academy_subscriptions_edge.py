@@ -185,7 +185,6 @@ def test_custom_discount_larger_than_price_floors_at_zero(client, today):
     assert r.get_json()["data"]["final_price"] == 0
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: quote accepts a negative custom_discount_amount (final_price above catalog)")
 def test_quote_rejects_negative_custom_discount(client):
     """A negative manual discount must never raise the price above the catalog."""
     r = client.post("/api/football/subscriptions/quote",
@@ -212,7 +211,6 @@ def test_frozen_cannot_be_cancelled_or_confirmed(client, today):
         assert r.status_code == 400 and r.get_json()["code"] == "INVALID", action
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: extend/unfreeze can push end_date into the next subscription (no overlap check)")
 def test_extend_must_not_overlap_next_subscription(client, today):
     """Spec §4.2: no two non-cancelled subscriptions of a student may overlap."""
     group_id = _group()
@@ -222,9 +220,22 @@ def test_extend_must_not_overlap_next_subscription(client, today):
     r = client.post(f"/api/football/subscriptions/{first['id']}/extend", json={"days": 5, "reason": "x"},
                     headers=_HDR)
     assert r.status_code == 409, r.get_json()
+    assert r.get_json()["code"] == "SUBSCRIPTION_OVERLAP"
 
 
-@pytest.mark.xfail(strict=True, reason="RISK: pending_payment makes a student managed; legacy subscriber flips to false until payment confirmed")
+def test_unfreeze_must_not_overlap_next_subscription(client, today):
+    """Owner decision: unfreeze gets the same 409 as extend; cancel the renewal (or wait) first."""
+    group_id = _group()
+    student_id = _student(group_id)
+    first = _active(client, student_id, group_id)  # 2027-01-10 .. 2027-02-10
+    client.post(f"/api/football/subscriptions/{first['id']}/freeze", json={"reason": "a"}, headers=_HDR)
+    assert _create(client, student_id, group_id, start_date="2027-02-10").status_code == 201
+    today(date(2027, 1, 15))
+    r = client.post(f"/api/football/subscriptions/{first['id']}/unfreeze", json={"reason": "b"}, headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "SUBSCRIPTION_OVERLAP", r.get_json()
+    assert _sql("SELECT status FROM academy_subscriptions WHERE id = %s", (first["id"],))[0] == "frozen"
+
+
 def test_legacy_subscriber_with_pending_renewal_keeps_subscribed(client, today):
     """Review focus #1: a current (legacy) subscriber must not flip to false just because a
     renewal was entered and is waiting for an admin to confirm payment."""
@@ -235,7 +246,6 @@ def test_legacy_subscriber_with_pending_renewal_keeps_subscribed(client, today):
     assert _sql("SELECT subscribed FROM academy_users WHERE id = %s", (legacy,))[0] is True
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT(minor): student existence check is not sport-scoped (200 [] instead of 404)")
 def test_student_subscriptions_other_sport_is_404(client, today):
     group_id = _group()
     student_id = _student(group_id)
@@ -280,7 +290,6 @@ def test_attachment_boundaries_and_types(client):
     assert r.get_json()["data"]["attachment"]["name"] == "passwd.jpg"
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: newline in attachment name is stored; download raises ValueError -> 500")
 def test_attachment_name_with_newline_still_downloads(client):
     """A client-chosen file name must never make the download route fail (header injection)."""
     student_id = _student(_group())
@@ -339,7 +348,6 @@ def test_phone_change_to_same_number_other_spelling_is_noop(client):
     assert _sql("SELECT parent_phone FROM academy_users WHERE id = %s", (sid,)) == ("77010000721",)
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: two customers rows with old-number spellings -> UniqueViolation -> 500")
 def test_phone_change_with_duplicate_customer_spellings_does_not_500(client):
     """customers.phone is UNIQUE; two legacy spellings of the old number must not crash the move."""
     _student(_group(), phone="77010000731", name="EDGT dup")

@@ -221,6 +221,11 @@ def quote(
         raise _validation("type_id: subscription type not found or inactive.")
     if discount_type_id is not None and custom_discount_amount is not None:
         raise _validation("use either discount_type_id or custom_discount_amount, not both.")
+    if custom_discount_amount is not None and (
+        not isinstance(custom_discount_amount, int) or isinstance(custom_discount_amount, bool)
+        or custom_discount_amount < 0
+    ):
+        raise _validation("custom_discount_amount must be an integer >= 0.")
     discount_amount, discount_name = 0, None
     if discount_type_id is not None:
         discount = _get("discount_types", discount_type_id, sport)
@@ -269,6 +274,23 @@ def _with_events(cur, rows: list[dict]) -> list[dict]:
     ]
 
 
+def _check_overlap(cur, user_id: int, start: date, end: date, exclude_id: int | None = None) -> None:
+    """409 if [start, end) overlaps another non-cancelled subscription of the student.
+
+    Back-to-back is fine: a renewal may start on the previous end date.
+    """
+    cur.execute(
+        """
+        SELECT 1 FROM academy_subscriptions
+        WHERE user_id = %s AND id IS DISTINCT FROM %s AND status <> 'cancelled' AND start_date < %s AND end_date > %s
+        LIMIT 1
+        """,
+        (user_id, exclude_id, end, start),
+    )
+    if cur.fetchone():
+        raise SubscriptionError("SUBSCRIPTION_OVERLAP", "Dates overlap another subscription of this student.", 409)
+
+
 def get_subscription(subscription_id: int) -> dict | None:
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -293,12 +315,8 @@ def create_subscription(
 ) -> dict:
     if payment_method not in PAYMENT_METHODS:
         raise _validation(f"payment_method must be one of {', '.join(PAYMENT_METHODS)}.")
-    if custom_discount_amount is not None:
-        if not isinstance(custom_discount_amount, int) or custom_discount_amount < 0:
-            raise _validation("custom_discount_amount must be an integer >= 0.")
-        custom_discount_reason = _reason(custom_discount_reason)
-    else:
-        custom_discount_reason = None
+    # The amount itself is validated in quote().
+    custom_discount_reason = _reason(custom_discount_reason) if custom_discount_amount is not None else None
     if comment is not None and not comment.strip():
         comment = None  # an empty textarea means "no comment"
     if comment is not None and len(comment.strip()) > COMMENT_MAX:
@@ -328,19 +346,7 @@ def create_subscription(
             group = cur.fetchone()
             if not group or group["group_type"] != sport:
                 raise _validation("group_id: group not found in this sport.")
-            # Back-to-back is fine: a renewal may start on the previous end date.
-            cur.execute(
-                """
-                SELECT 1 FROM academy_subscriptions
-                WHERE user_id = %s AND status <> 'cancelled' AND start_date < %s AND end_date > %s
-                LIMIT 1
-                """,
-                (student_id, end, start_date),
-            )
-            if cur.fetchone():
-                raise SubscriptionError(
-                    "SUBSCRIPTION_OVERLAP", "Dates overlap another subscription of this student.", 409
-                )
+            _check_overlap(cur, student_id, start_date, end)
             if student["assigned_group_id"] != group_id:
                 cur.execute(
                     "UPDATE academy_users SET assigned_group_id = %s, updated_at = NOW() WHERE id = %s",
@@ -448,6 +454,7 @@ def cancel(subscription_id: int, reason, actor) -> dict:
 
 def _shift_end(cur, row, days: int, extra_sql: str = "") -> date:
     new_end = row["end_date"] + timedelta(days=days)
+    _check_overlap(cur, row["user_id"], row["start_date"], new_end, exclude_id=row["id"])
     cur.execute(f"UPDATE academy_subscriptions SET end_date = %s{extra_sql} WHERE id = %s", (new_end, row["id"]))
     return new_end
 
@@ -493,8 +500,9 @@ def unfreeze(subscription_id: int, reason, actor) -> dict:
 def recompute_subscribed(user_id: int | None = None) -> None:
     """Mirror subscriptions into academy_users.subscribed (+ that student's trials).
 
-    Only students with at least one non-cancelled subscription are touched;
-    everyone else keeps the manual flag (all pre-launch subscribers).
+    Only students with at least one active/frozen subscription (payment confirmed) are
+    touched; everyone else keeps the manual flag (all pre-launch subscribers, also while
+    their first renewal waits in pending_payment).
     subscribed = an active/frozen subscription with end_date >= today exists.
     """
     with _conn() as conn:
@@ -507,7 +515,10 @@ def recompute_subscribed(user_id: int | None = None) -> None:
                            WHERE s.user_id = u.id AND s.status IN ('active', 'frozen') AND s.end_date >= %s
                        ) AS want
                 FROM academy_users u
-                WHERE EXISTS (SELECT 1 FROM academy_subscriptions s WHERE s.user_id = u.id AND s.status <> 'cancelled')
+                WHERE EXISTS (
+                    SELECT 1 FROM academy_subscriptions s
+                    WHERE s.user_id = u.id AND s.status IN ('active', 'frozen')
+                )
                   AND (%s::int IS NULL OR u.id = %s)
                 """,
                 (today(), user_id, user_id),
@@ -599,7 +610,9 @@ def _decode_attachment(attachment) -> tuple[bytes, str, str]:
     mime = _sniff_mime(data)
     if mime is None:
         raise _validation(f"attachment: allowed types are {', '.join(ATTACHMENT_MIMES)}.")
-    name = os.path.basename(str(attachment.get("name") or "").replace("\\", "/")).strip()[:200] or "attachment"
+    name = os.path.basename(str(attachment.get("name") or "").replace("\\", "/"))
+    # Control characters (CR/LF) would break the download's Content-Disposition header.
+    name = "".join(ch for ch in name if ch.isprintable()).strip()[:200] or "attachment"
     return data, mime, name
 
 
@@ -869,8 +882,15 @@ def update_client(sport: str, phone: str, actor, parent_name=_UNSET, new_phone=N
                             (new_key, old))
                 cur.execute("UPDATE academy_payments SET parent_phone = %s, updated_at = NOW() "
                             "WHERE parent_phone = ANY(%s)", (new_key, old))
-                cur.execute("UPDATE customers SET phone = %s, updated_at = NOW() WHERE phone = ANY(%s)",
-                            (new_key, old))
+                # customers.phone is UNIQUE: if legacy rows hold several spellings of the old
+                # number, move only one (the canonical spelling first); the rest stay as they are.
+                cur.execute(
+                    """
+                    UPDATE customers SET phone = %s, updated_at = NOW()
+                    WHERE id = (SELECT id FROM customers WHERE phone = ANY(%s) ORDER BY phone <> %s, id LIMIT 1)
+                    """,
+                    (new_key, old, old_key),
+                )
                 _audit(cur, "customer", old_key, "phone", old_key, new_key, actor)
                 phone_now = new_key
             cur.execute("SELECT parent_name FROM academy_users WHERE id = %s", (ids[0],))
@@ -912,9 +932,3 @@ def log_student_changes(student_id: int, before: dict, actor) -> None:
                 if before.get(field) != after.get(field):
                     _audit(cur, "student", student_id, field, before.get(field), after.get(field), actor)
 
-
-def student_exists(student_id: int) -> bool:
-    with _conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM academy_users WHERE id = %s", (student_id,))
-            return cur.fetchone() is not None

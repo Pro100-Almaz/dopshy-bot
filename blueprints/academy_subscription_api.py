@@ -249,7 +249,7 @@ def create_subscription(sport: str):
 def student_subscriptions(sport: str, student_id: int):
     if err := _bad_sport(sport):
         return err
-    if not repo.student_exists(student_id):
+    if not academy_repo.user_belongs_to_type(student_id, sport):
         return _not_found("Student not found.")
     return _ok(_serialize_deep(repo.list_student_subscriptions(student_id, sport)))
 
