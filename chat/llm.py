@@ -326,7 +326,10 @@ def route_trial_message(
         "Use trial_edit when the user wants to change a detail of an existing signup — "
         "e.g. 'перенесите на другое время', 'поменяйте дату', 'измените имя ребенка'. "
         "Use human_help when they ask for an administrator or a live person — e.g. "
-        "'маған адам жауап берсін', 'соедините с администратором' — and when the message "
+        "'маған адам жауап берсін', 'соедините с администратором' — when they are irritated that the "
+        "bot repeats itself or does not understand — e.g. 'вы мне опять это пишете', 'я же уже "
+        "написала', 'түсінбейсіз бе' — "
+        "and when the message "
         "is something staff must act on today about the child's safety or attendance — e.g. "
         "'бүгін баламды әжесі алып кетеді', 'сегодня ребёнка заберёт папа', "
         "'балам бүгін келмейді'. "
@@ -342,7 +345,10 @@ def route_trial_message(
         "a fragment with no clear question or request, or a message whose meaning is "
         "ambiguous even with the conversation history. Do not use unclear for greetings, "
         "thanks, or a short answer to the bot's own question. "
-        "Detect Russian as ru and Kazakh as kk."
+        "Detect Russian as ru and Kazakh as kk. Kazakh is often typed in Russian letters and "
+        "misspelled — 'Салеметсизбе', 'Салепетсизбе', 'Растап койдым', 'Сатып алды', 'канша турады', "
+        "'кай уакытта', 'жаксы', 'рахмет' — that is kk, not ru and not unclear: read it as the Kazakh "
+        "it spells ('Растап койдым' = I confirmed, 'Сатып алды' = bought)."
     )
     if pending:
         system_content += (
