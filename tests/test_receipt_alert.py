@@ -53,13 +53,15 @@ def _seen_ago(bid, minutes):
 
 
 @pytest.mark.parametrize("sender", [_WA, "+" + _WA])
-def test_mark_receipt_seen_only_pending_bookings(sender):
+def test_mark_receipt_seen_only_invoiced_bookings(sender):
     paying = _booking("2027-08-01")
     consent = _booking("2027-08-02", state="awaiting_consent")
     paid = _booking("2027-08-03", state="confirmed")
     other = _booking("2027-08-04", phone="87071112233")
 
-    assert sorted(booking_repo.mark_receipt_seen(sender)) == sorted([paying, consent])
+    assert booking_repo.mark_receipt_seen(sender) == [paying]
+    assert _col(consent, "receipt_seen_at") is None, "no invoice yet in the consent dialog"
+    assert booking_repo.has_unpaid_booking(sender)
 
     assert _col(paid, "receipt_seen_at") is None and _col(other, "receipt_seen_at") is None
     first = _col(paying, "receipt_seen_at")

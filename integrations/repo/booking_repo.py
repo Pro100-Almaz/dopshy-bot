@@ -1,3 +1,5 @@
+import re
+
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
@@ -212,18 +214,66 @@ def _receipt_phone_keys(phone: str) -> list[str]:
 
 
 def mark_receipt_seen(phone: str) -> list[int]:
-    """A file (possibly a receipt) came from `phone`: stamp their unpaid
-    bookings once (the first file counts). Returns the ids stamped."""
+    """A file (possibly a receipt) came from `phone`: stamp their invoiced,
+    unpaid bookings once (the first file counts). Returns the ids stamped.
+    awaiting_consent is skipped: no invoice exists yet, so a file then cannot
+    be its receipt, and stamping it would fire the alert right after the
+    invoice and swallow the real receipt sent later."""
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 UPDATE bookings SET receipt_seen_at = NOW()
                  WHERE phone = ANY(%s)
-                   AND state IN ('awaiting_consent', 'awaiting_payment')
+                   AND state = 'awaiting_payment'
                    AND receipt_seen_at IS NULL AND NOT is_test
                 RETURNING id
             """, (_receipt_phone_keys(phone),))
             return [r[0] for r in cur.fetchall()]
+
+
+def has_unpaid_booking(phone: str) -> bool:
+    """`phone` has a booking still in the consent/payment stage."""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT 1 FROM bookings
+                 WHERE phone = ANY(%s)
+                   AND state IN ('awaiting_consent', 'awaiting_payment')
+                   AND NOT is_test
+                 LIMIT 1
+            """, (_receipt_phone_keys(phone),))
+            return cur.fetchone() is not None
+
+
+def claim_no_booking_receipt_alert(phone: str) -> bool:
+    """True once per number per day: the caller may alert the admin that a
+    file came from a number with no unpaid booking. Atomic across workers."""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO receipt_no_booking_alerts (phone) VALUES (%s)
+                ON CONFLICT (phone) DO UPDATE SET alerted_at = NOW()
+                 WHERE receipt_no_booking_alerts.alerted_at < NOW() - INTERVAL '1 day'
+                RETURNING phone
+            """, (re.sub(r"\D", "", phone),))
+            return cur.fetchone() is not None
+
+
+def release_no_booking_receipt_alert(phone: str) -> None:
+    """Undo the claim when the alert was not delivered, so the next file retries."""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM receipt_no_booking_alerts WHERE phone = %s",
+                        (re.sub(r"\D", "", phone),))
+
+
+def release_receipt_alerts(booking_ids: list[int]) -> None:
+    """Undo claim_receipt_alerts for bookings whose alert was not delivered,
+    so the next sweep (within the 1-hour window) retries."""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE bookings SET receipt_alerted_at = NULL WHERE id = ANY(%s)",
+                        (list(booking_ids),))
 
 
 def claim_receipt_alerts(delay_s: int = 180) -> list[dict]:
@@ -237,7 +287,7 @@ def claim_receipt_alerts(delay_s: int = 180) -> list[dict]:
                  WHERE receipt_alerted_at IS NULL
                    AND receipt_seen_at < NOW() - make_interval(secs => %s)
                    AND receipt_seen_at > NOW() - INTERVAL '1 hour'
-                   AND state IN ('awaiting_consent', 'awaiting_payment')
+                   AND state = 'awaiting_payment'
                    AND NOT is_test
                 RETURNING id, phone, customer_name, date, time_start, time_end,
                           field, format, state, payment_method

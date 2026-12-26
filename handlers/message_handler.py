@@ -41,7 +41,7 @@ from handlers.edit_trial import (
 )
 from integrations import booking, trial
 from handlers import booking_buttons
-from integrations import platform_prefill
+from integrations import platform_prefill, sweeper
 from utils import display_end_time, now_almaty, parse_relative_weekdays, parse_weekdays, today_almaty
 from integrations.repo import academy_repo, booking_repo
 from integrations.repo import postgres as _pg
@@ -662,12 +662,13 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             return
 
         # Photos / PDFs (often a payment receipt): never answered. Payment is
-        # confirmed only by the ApiPay webhook; an unpaid booking whose file got
-        # no payment within ~3 min alerts the admin (sweeper.alert_unpaid_receipts).
+        # confirmed only by the ApiPay webhook; an invoiced booking whose file got
+        # no payment within ~3 min, or a file from a number with no unpaid
+        # booking, alerts the admin (sweeper.note_receipt_file).
         # A caption is the client's text and is answered like a typed message.
         if msg_type in ("image", "document"):
             try:
-                booking_repo.mark_receipt_seen(sender_id)
+                sweeper.note_receipt_file(sender_id)
             except Exception:
                 logger.exception("[RECEIPT] Не удалось отметить файл от %s", sender_id)
             if not (text or "").strip():

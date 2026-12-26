@@ -237,9 +237,12 @@ new_booking intent (keyword or LLM tool)
 
 Payment is confirmed **only by the ApiPay webhook**. Receipt files (photo/PDF) are never read or answered:
 an image/document without a caption gets no reply and stays unread; a caption is handled as a normal
-text message. If the sender has an unpaid booking (`awaiting_consent`/`awaiting_payment`), it is stamped
+text message. If the sender has an invoiced booking (`awaiting_payment`), it is stamped
 `receipt_seen_at`; when no ApiPay payment arrives within ~3 minutes, `sweeper.alert_unpaid_receipts`
-(1-minute job, atomic claim → `receipt_alerted_at`) sends one admin alert per client via `alert_admin`.
+(1-minute job, atomic claim → `receipt_alerted_at`; a failed delivery is released and retried) sends one
+admin alert per client via `alert_admin`. A file from a number with no unpaid booking (or whose link
+booking already expired) alerts the admin at once, once per number per day (`receipt_no_booking_alerts`,
+migration 075). A file during the consent dialog (`awaiting_consent`, no invoice yet) does nothing.
 
 Slot reservations that go unpaid past `reserved_until` and abandoned DRAFT rows are swept every 5 minutes by APScheduler in `app.py`, routed through `cancel_booking` so the audit log captures every transition.
 

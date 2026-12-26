@@ -77,7 +77,7 @@ def clean_db(request):
         with conn.cursor() as cur:
             cur.execute(
                 "TRUNCATE customers, discounts, contracts, contract_bookings, bookings, booking_events, payments, booking_sessions, "
-                "apipay_invoices, contract_installments, consent_requests, whatsapp_last_inbound, academy_payment_ledger "
+                "apipay_invoices, contract_installments, consent_requests, whatsapp_last_inbound, academy_payment_ledger, receipt_no_booking_alerts "
                 "RESTART IDENTITY CASCADE"
             )
     yield
@@ -130,3 +130,14 @@ def _no_network(monkeypatch):
 
     for name in ("request", "get", "post"):
         monkeypatch.setattr(requests, name, _blocked)
+    # Sessions too: google-auth/gspread (the real Sheet) go through one.
+    monkeypatch.setattr(requests.Session, "request", _blocked)
+
+    # The OpenAI SDK talks over httpx.
+    import httpx
+
+    def _blocked_httpx(*args, **kwargs):
+        raise httpx.ConnectError("network blocked in tests")
+
+    monkeypatch.setattr(httpx.Client, "send", _blocked_httpx)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _blocked_httpx)

@@ -49,7 +49,7 @@ def test_document_is_silent(monkeypatch):
     })
     monkeypatch.setattr(message_handler, "is_bot_paused", lambda phone: False)
     monkeypatch.setattr(message_handler, "is_existing_academy_client", lambda phone: False)
-    monkeypatch.setattr(message_handler.booking_repo, "mark_receipt_seen", lambda phone: [])
+    monkeypatch.setattr(message_handler.sweeper, "note_receipt_file", lambda phone: None)
     monkeypatch.setattr(
         message_handler,
         "mark_as_read",

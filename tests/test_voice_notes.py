@@ -176,7 +176,7 @@ def _setup(monkeypatch, bot_name, audio=b"ogg", transcript=TRANSCRIPT):
     monkeypatch.setattr(message_handler, "route_trial_message", fake_trial_route)
     monkeypatch.setattr(message_handler, "get_ai_response",
                         lambda **kw: (calls.append(("llm",)) or ("Ответ", None)))
-    monkeypatch.setattr(message_handler.booking_repo, "mark_receipt_seen",
+    monkeypatch.setattr(message_handler.sweeper, "note_receipt_file",
                         lambda phone: calls.append(("receipt_seen", phone)))
     return calls
 
@@ -293,7 +293,7 @@ def test_arena_receipt_seen_failure_still_silent(monkeypatch):
     def boom(phone):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(message_handler.booking_repo, "mark_receipt_seen", boom)
+    monkeypatch.setattr(message_handler.sweeper, "note_receipt_file", boom)
     message_handler.handle_incoming_message(_file("document"))
     assert _sends(calls) == []
 

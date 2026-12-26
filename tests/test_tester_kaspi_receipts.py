@@ -124,12 +124,10 @@ def test_handler_invalid_number_is_re_asked(bot, apipay, monkeypatch, junk):  # 
     _tap("✅ Согласен")
     _say(junk)
     assert apipay["created"] == [] and apipay["checked"] == []
-    assert "Отправить счёт на этот номер" in _client_texts(bot["out"])[-1]
+    last = _client_texts(bot["out"])[-1]
+    assert "Отправить счёт на этот номер" in last or "Не удалось распознать номер" in last
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: parse_phone accepts any 8XXXXXXXXXX, not only KZ mobile "
-                                       "(87XX…); a landline/garbage number is sent to ApiPay and burns the "
-                                       "one retry instead of being re-asked")
 @pytest.mark.parametrize("not_mobile", ["87172123456", "81234567890"])
 def test_non_mobile_number_is_re_asked_not_checked(bot, apipay, monkeypatch, not_mobile):  # noqa: F811
     _confirm(monkeypatch, "2027-10-04")
@@ -184,8 +182,10 @@ def test_file_without_caption_is_silent(bot, alerts, msg_type, mime, pending):  
     if pending:
         assert _col(bid, "receipt_seen_at") is not None
         _seen_ago(bid, 4)
+    else:
+        assert "без неоплаченной брони" in alerts[0]["reason"], "no booking: the admin is told at once"
     sweeper.alert_unpaid_receipts()
-    assert len(alerts) == (1 if pending else 0)
+    assert len(alerts) == 1
 
 
 def test_caption_when_does_it_start_is_answered(bot, alerts):  # noqa: F811
@@ -233,13 +233,89 @@ def test_academy_file_untouched_even_with_pending_arena_booking(bot, alerts, mon
     assert _col(bid, "receipt_seen_at") is None
 
 
-def test_lost_alert_when_delivery_fails(monkeypatch):
-    """Claim-then-send: a failed admin delivery is never retried (documents a risk)."""
+def test_failed_alert_delivery_is_retried(monkeypatch):
+    """A failed admin delivery releases the claim; the next sweep retries it."""
+    results = iter(["failed", "text"])
     calls = []
-    monkeypatch.setattr(client_notify, "alert_admin", lambda *a, **k: calls.append(a) or "failed")
+    monkeypatch.setattr(client_notify, "alert_admin", lambda *a, **k: calls.append(a) or next(results))
     bid = _booking("2027-10-14")
     booking_repo.mark_receipt_seen(_SENDER)
     _seen_ago(bid, 4)
+    assert sweeper.alert_unpaid_receipts() == 0
+    assert _col(bid, "receipt_alerted_at") is None
+    assert sweeper.alert_unpaid_receipts() == 1
     sweeper.alert_unpaid_receipts()
-    sweeper.alert_unpaid_receipts()
-    assert len(calls) == 1 and _col(bid, "receipt_alerted_at") is not None
+    assert len(calls) == 2 and _col(bid, "receipt_alerted_at") is not None
+
+
+def test_broken_row_does_not_drop_other_clients_alerts(monkeypatch):
+    sent = []
+
+    def alert(reason, client, booking, details="", **kw):
+        if "+7 700 123 45 67" in client:
+            raise RuntimeError("format boom")
+        sent.append(client)
+        return "text"
+
+    monkeypatch.setattr(client_notify, "alert_admin", alert)
+    a = _booking("2027-10-15")
+    b = _booking("2027-10-16", phone="87071112233")
+    _seen_ago(a, 4)
+    _seen_ago(b, 4)
+    assert sweeper.alert_unpaid_receipts() == 1
+    assert _col(a, "receipt_alerted_at") is None, "the broken one is released for a retry"
+    assert _col(b, "receipt_alerted_at") is not None
+
+
+def test_mixed_text_bills_the_typed_number(bot, apipay, monkeypatch):  # noqa: F811
+    _confirm(monkeypatch, "2027-10-17")
+    _tap("✅ Согласен")
+    _say("Да, 87015554433 в 19:00")
+    assert apipay["created"] == [{"phone": _KASPI2, "amount": 10000}]
+
+
+@pytest.mark.parametrize("text", ["у меня 2 номера: 87015554433 и 87071112233", "да, 8701555443"])
+def test_ambiguous_or_broken_number_never_bills_the_offered_one(bot, apipay, monkeypatch, text):  # noqa: F811
+    _confirm(monkeypatch, "2027-10-18")
+    _tap("✅ Согласен")
+    _say(text)
+    assert apipay["checked"] == [] and apipay["created"] == []
+    assert "Не удалось распознать номер" in _client_texts(bot["out"])[-1]
+
+
+def test_file_during_consent_dialog_is_not_stamped_and_not_alerted(bot, apipay, alerts, monkeypatch):  # noqa: F811
+    """No invoice yet → a file then is not its receipt; the real one later counts."""
+    bid, _ = _confirm(monkeypatch, "2027-10-19")
+    message_handler.handle_incoming_message(_msg("image", media=WhatsAppMedia(id="m", mime_type="image/jpeg")))
+    assert _col(bid, "receipt_seen_at") is None and alerts == []
+    _tap("✅ Согласен")
+    _tap("✅ Да")
+    assert _col(bid, "state") == "awaiting_payment"
+    message_handler.handle_incoming_message(_msg("image", media=WhatsAppMedia(id="m", mime_type="image/jpeg")))
+    assert _col(bid, "receipt_seen_at") is not None
+
+
+def test_no_booking_file_alerts_once_per_day(bot, alerts):  # noqa: F811
+    """ТЗ item 5 acceptance 2: no booking → bot silent, admin signalled (once)."""
+    for _ in range(2):
+        message_handler.handle_incoming_message(
+            _msg("document", media=WhatsAppMedia(id="m", mime_type="application/pdf")))
+    assert bot["out"] == [] and bot["reads"] == []
+    assert len(alerts) == 1
+    assert "+7 700 123 45 67" in alerts[0]["client"]
+
+
+def test_expired_link_booking_file_alerts_admin(bot, alerts):  # noqa: F811
+    _booking("2027-10-20", state="unpaid", payment_method="link")
+    message_handler.handle_incoming_message(_msg("image", media=WhatsAppMedia(id="m", mime_type="image/jpeg")))
+    assert len(alerts) == 1 and "без неоплаченной брони" in alerts[0]["reason"]
+
+
+def test_no_booking_alert_retried_after_failed_delivery(monkeypatch):
+    results = iter(["failed", "text"])
+    calls = []
+    monkeypatch.setattr(client_notify, "alert_admin", lambda *a, **k: calls.append(a) or next(results))
+    sweeper.note_receipt_file(_SENDER)
+    sweeper.note_receipt_file(_SENDER)
+    sweeper.note_receipt_file(_SENDER)
+    assert len(calls) == 2

@@ -42,16 +42,21 @@ The old receipt reader (`receipt_parser` / `payment_validation` /
 
 1. An image/document **without a caption** gets no reply and is left unread.
    With a caption, the caption is handled as a normal text message.
-2. If the sender has an unpaid booking (`awaiting_consent` /
-   `awaiting_payment`), `booking_repo.mark_receipt_seen` stamps
-   `bookings.receipt_seen_at` (first file only; migration 074).
+2. `sweeper.note_receipt_file`: if the sender has an invoiced booking
+   (`awaiting_payment`), `booking_repo.mark_receipt_seen` stamps
+   `bookings.receipt_seen_at` (first file only; migration 074). A booking
+   still in the consent dialog (`awaiting_consent`, no invoice yet) is not
+   stamped and triggers nothing.
 3. `sweeper.alert_unpaid_receipts` (1-minute job in `app.py`, both workers)
    claims, in one atomic `UPDATE … RETURNING`, bookings still unpaid 3+ min
    after the file (and within the last hour), sets `receipt_alerted_at`, and
    sends **one** admin alert per client via `client_notify.alert_admin`. A
-   booking paid via ApiPay meanwhile is `confirmed` and never alerted.
-
-A file from a number with no unpaid booking only stays unread in the inbox.
+   booking paid via ApiPay meanwhile is `confirmed` and never alerted. A
+   failed delivery releases the claim, so the next sweep retries it.
+4. A file from a number with **no** unpaid booking (none, or its link booking
+   already expired/cancelled) alerts the admin immediately — once per number
+   per day (`receipt_no_booking_alerts`, migration 075, atomic
+   `INSERT … ON CONFLICT`). ТЗ item 5, acceptance case 2.
 
 ## 4. Shared `payments` table
 

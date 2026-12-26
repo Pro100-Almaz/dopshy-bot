@@ -61,6 +61,10 @@ def test_parse_same_number_answer(text, expected):
     ("+7 707 111 22 33", "87071112233"), ("87071112233", "87071112233"),
     ("7071112233", "87071112233"), ("мой номер 8 (707) 111-22-33", "87071112233"),
     ("12345", None), ("нет", None),
+    # KZ mobile only: a landline or garbage is re-asked, never sent to ApiPay.
+    ("87172123456", None), ("81234567890", None),
+    ("Да, 87071112233 в 19:00", "87071112233"),
+    ("87071112233 и 87015554433", None), ("87071112233, да 87071112233", "87071112233"),
 ])
 def test_parse_phone(text, expected):
     assert consent_flow.parse_phone(text) == expected

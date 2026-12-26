@@ -35,7 +35,8 @@ RECEIPT_ALERT_DELAY_SECONDS = 180
 def alert_unpaid_receipts() -> int:
     """One admin alert per client whose file got no ApiPay payment within
     RECEIPT_ALERT_DELAY_SECONDS. The claim is atomic, so both workers may run
-    this. Returns the number of alerts sent."""
+    this; a delivery that fails is released and retried by the next sweep.
+    Returns the number of alerts delivered."""
     from integrations import client_notify
     from integrations.consent_flow import canonical_phone, display_phone
     from integrations.repo import booking_repo
@@ -43,14 +44,48 @@ def alert_unpaid_receipts() -> int:
     by_client: dict[str, list[dict]] = {}
     for row in booking_repo.claim_receipt_alerts(RECEIPT_ALERT_DELAY_SECONDS):
         by_client.setdefault(canonical_phone(row["phone"]), []).append(row)
+    sent = 0
     for rows in by_client.values():
-        reason = ("клиент прислал файл (возможно чек) по оплате ссылкой"
-                  if any(r.get("payment_method") == "link" for r in rows) else
-                  "клиент прислал файл (возможно чек), оплата через ApiPay за 3 мин не пришла")
-        name = next((r["customer_name"] for r in rows if r.get("customer_name")), None) or "без имени"
-        booking = (f"{client_notify.fmt_slots(rows)} "
-                   f"({', '.join(f'#{r['id']} {r['state']}' for r in rows)})")
-        client_notify.alert_admin(
-            reason, f"{name}, {display_phone(rows[0]['phone'])}", booking,
-            action="Проверьте чек и подтвердите бронь вручную, если оплата есть.")
-    return len(by_client)
+        try:
+            reason = ("клиент прислал файл (возможно чек) по оплате ссылкой"
+                      if any(r.get("payment_method") == "link" for r in rows) else
+                      "клиент прислал файл (возможно чек), оплата через ApiPay за 3 мин не пришла")
+            name = next((r["customer_name"] for r in rows if r.get("customer_name")), None) or "без имени"
+            booking = (f"{client_notify.fmt_slots(rows)} "
+                       f"({', '.join(f'#{r['id']} {r['state']}' for r in rows)})")
+            delivered = client_notify.alert_admin(
+                reason, f"{name}, {display_phone(rows[0]['phone'])}", booking,
+                action="Проверьте чек и подтвердите бронь вручную, если оплата есть.") != "failed"
+        except Exception:
+            logger.exception("[RECEIPT] Алерт по %s не собран", [r["id"] for r in rows])
+            delivered = False
+        if delivered:
+            sent += 1
+        else:
+            booking_repo.release_receipt_alerts([r["id"] for r in rows])
+    return sent
+
+
+def note_receipt_file(phone: str) -> None:
+    """A photo/PDF (possibly a receipt) came from `phone` and was not answered.
+
+    Invoiced, unpaid booking → stamped; alert_unpaid_receipts alerts the admin
+    if ApiPay does not confirm within ~3 min. No unpaid booking at all (none,
+    or its link booking already expired/cancelled) → nothing can confirm it,
+    so the admin is alerted now, once per number per day. A booking still in
+    the consent dialog → nothing: no invoice exists yet.
+    """
+    from integrations import client_notify
+    from integrations.consent_flow import display_phone
+    from integrations.repo import booking_repo
+
+    if booking_repo.mark_receipt_seen(phone) or booking_repo.has_unpaid_booking(phone):
+        return
+    if not booking_repo.claim_no_booking_receipt_alert(phone):
+        return
+    delivered = client_notify.alert_admin(
+        "клиент без неоплаченной брони прислал файл (возможно чек)",
+        display_phone(phone), "неоплаченной брони нет",
+        action="Проверьте файл: возможно, оплата по истёкшей или отменённой брони.")
+    if delivered == "failed":
+        booking_repo.release_no_booking_receipt_alert(phone)

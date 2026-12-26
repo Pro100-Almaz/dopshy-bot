@@ -318,15 +318,30 @@ def parse_answer(text: str, same_number: bool = False) -> str | None:
     return None
 
 
+# A phone-looking run: digits with the usual separators (+7 (701) 555-44-33).
+_PHONE_RUN_RE = re.compile(r"\+?\d[\d\s\-()]*\d")
+
+
 def parse_phone(text: str) -> str | None:
-    """A Kaspi-shaped number in `text`, in ApiPay's 8XXXXXXXXXX form, or None."""
-    digits = re.sub(r"\D", "", text or "")
-    if not digits:
-        return None
-    try:
-        return apipay_client.normalize_phone(digits)
-    except ApiPayError:
-        return None
+    """The one KZ mobile number (87XXXXXXXXX, ApiPay's form) in `text`, or None.
+
+    Each number-looking run is read on its own, so «Да, 8701… в 19:00» finds
+    the number. None when there is no valid mobile, more than one distinct
+    one, or another long digit run (a mistyped number) next to it."""
+    found: set[str] = set()
+    for run in _PHONE_RUN_RE.findall(text or ""):
+        digits = re.sub(r"\D", "", run)
+        if len(digits) < 7:
+            continue  # a time, a count, a price — not a phone attempt
+        try:
+            phone = apipay_client.normalize_phone(digits)
+        except ApiPayError:
+            return None
+        if not re.fullmatch(r"87[04-7]\d{8}", phone):
+            # KZ mobiles are +7 70x/74x/75x/76x/77x; 71x/72x are landlines.
+            return None  # re-ask, never spend the one Kaspi check on it
+        found.add(phone)
+    return found.pop() if len(found) == 1 else None
 
 
 # ---------------------------------------------------------------------------
@@ -952,6 +967,9 @@ def handle_message(phone: str, text: str) -> str | None:
         typed = parse_phone(text)
         if typed:
             return _try_number(req, typed)
+        if re.search(r"\d(?:[\s\-()]*\d){6}", text or ""):
+            # They typed a number we can't use: never fall back to the offered one.
+            return _t("bad_format", lang)
         answer = parse_answer(text, same_number=True)
         if answer == "yes":
             return _try_number(req, req["suggested_phone"])
