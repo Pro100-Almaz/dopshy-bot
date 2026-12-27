@@ -241,7 +241,10 @@ def has_active_booking(phone: str) -> bool:
                 SELECT 1 FROM bookings
                  WHERE phone = ANY(%s)
                    AND (state IN ('awaiting_consent', 'awaiting_payment')
-                        OR (state = 'confirmed' AND date >= CURRENT_DATE - INTERVAL '1 day'))
+                        OR (state = 'confirmed' AND date >= CURRENT_DATE - INTERVAL '1 day')
+                        -- a file already stamped on this booking within the hour:
+                        -- the 3-minute sweep alerts it, so no second alert here
+                        OR receipt_seen_at > NOW() - INTERVAL '1 hour')
                    AND NOT is_test
                  LIMIT 1
             """, (_receipt_phone_keys(phone),))

@@ -57,7 +57,6 @@ def test_retry_step_yes_word_does_not_spend_the_retry(bot, apipay, monkeypatch):
     assert _row(bid)["payment_method"] != "link"
 
 
-@pytest.mark.xfail(strict=True, reason="round 4: «да, только не на этот» bills the offered number")
 @pytest.mark.parametrize("text", ["Да, только не на этот", "Иә, бірақ бұл нөмір емес"])
 def test_yes_but_not_this_number_is_not_billed(bot, apipay, monkeypatch, text):  # noqa: F811
     _confirm(monkeypatch, "2028-01-04", lang="kk" if "Иә" in text else "ru")
@@ -66,8 +65,6 @@ def test_yes_but_not_this_number_is_not_billed(bot, apipay, monkeypatch, text): 
     assert apipay["created"] == [], "the client refused this number"
 
 
-@pytest.mark.xfail(strict=False, reason="round 4: the losing tap tells the client «бронь уже не активна» "
-                                        "right after the invoice (race; same as the old offer-step tap)")
 def test_concurrent_double_yes_one_invoice(bot, apipay, monkeypatch):  # noqa: F811
     """«✅ Да» delivered twice at once (button messages run in parallel threads)."""
     bid, _ = _confirm(monkeypatch, "2028-01-05")
@@ -84,7 +81,6 @@ def test_concurrent_double_yes_one_invoice(bot, apipay, monkeypatch):  # noqa: F
 # Item 5
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="round 4: file before + after invoice expiry → 2 admin alerts")
 def test_second_file_after_invoice_expiry_alerts_once(bot, alerts):  # noqa: F811
     """File 1 while invoiced; the invoice expires; file 2 → no-booking alert now,
     then the 3-min sweep alerts the same booking again."""
@@ -116,3 +112,15 @@ def test_paid_after_file_but_then_cancelled_by_manager_no_alert_when_confirmed(b
     _seen_ago(bid, 4)
     assert sweeper.alert_unpaid_receipts() == 0 and alerts == []
     assert _col(bid, "receipt_alerted_at") is None
+
+
+@pytest.mark.parametrize("text", ["Да, только не на этот", "да не тот", "иә, бірақ бұл нөмір емес", "дұрыс емес"])
+def test_refusal_with_yes_word_is_no(text):
+    from integrations.consent_flow import parse_answer
+    assert parse_answer(text, same_number=True) == "no"
+
+
+@pytest.mark.parametrize("text", ["да", "Иә", "дұрыс", "ок, да"])
+def test_plain_yes_still_yes(text):
+    from integrations.consent_flow import parse_answer
+    assert parse_answer(text, same_number=True) == "yes"

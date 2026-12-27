@@ -278,7 +278,11 @@ _NO_PHRASES = ("не соглас", "келіспей", "келиспей")
 # "Another number" — only meaningful as an answer to "same number as last time?".
 # Stems: «другой / другом / другого / другую», «басқа / баска».
 # Word-start only, so «вдруг» is not "another number".
-_OTHER_NUMBER_RE = re.compile(r"(?<!\w)(?:басқа|баска|друг)")
+_OTHER_NUMBER_RE = re.compile(
+    r"(?<!\w)(?:басқа|баска|друг)"
+    # «Да, только не на этот», «да не тот», «бұл нөмір емес», «дұрыс емес»:
+    # a refusal of this number even when a yes-word is next to it.
+    r"|(?<!\w)не\s+(?:на\s+)?(?:этот|тот|мой|сюда)(?!\w)|(?<!\w)емес(?!\w)")
 _NO_RE = _word_re(["жоқ", "жок", "нет", "no", "отмена", "отменить", "бас тартамын"])
 _YES_RE = _word_re(["келісемін", "келисемин", "келісем", "согласен", "согласна",
                     "согласны", "иә", "ия", "иа", "да", "yes", "ok", "ок",
@@ -901,6 +905,8 @@ def _try_number(req: dict, number: str) -> str:
         return _t("no_invoice", lang)
     if result["code"] == "PAYMENT_PROVIDER_ERROR":
         return _t("send_failed", lang, error=result.get("error", ""))
+    if (get_request(req["id"]) or {}).get("step") == "done":
+        return ""  # a parallel «✅ Да» already sent the invoice: say nothing more
     return _t("gone", lang)
 
 

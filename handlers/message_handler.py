@@ -741,8 +741,9 @@ def handle_incoming_message(payload: IncomingWhatsAppMessage) -> None:
             consent_reply = consent_flow.handle_message(sender_id, user_text)
             if consent_reply is not None:
                 append_message(chat_id, "user", user_text)
-                append_message(chat_id, "assistant", consent_reply)
-                send_text_message(channel, sender_id, consent_reply)
+                if consent_reply:  # "" = handled, nothing to send
+                    append_message(chat_id, "assistant", consent_reply)
+                    send_text_message(channel, sender_id, consent_reply)
                 return
 
         try:
