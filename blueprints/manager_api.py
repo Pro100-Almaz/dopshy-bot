@@ -1190,6 +1190,9 @@ def request_payment_for_hold(booking_id: int):
     booking = repo.get_booking(booking_id)
     if not booking:
         return jsonify({"ok": False, "code": "NOT_FOUND", "message": "Бронь не найдена."}), 404
+    if booking.get("is_fs_dopsy"):  # before any ApiPay call: nothing to bill
+        return jsonify({"ok": False, "code": "NOT_A_HOLD",
+                        "message": "Бронь FS Dopsy не оплачивается."}), 409
     phone = body.get("phone") or booking.get("phone")
     contact = consent_flow.canonical_phone(phone)
     if len(contact) != 11 or not contact.startswith("7"):
@@ -1378,7 +1381,7 @@ def patch_booking(booking_id: int):
             except Exception as exc:
                 logger.error("[MANAGER_API] sheet sync failed for booking %s: %s", booking_id, exc)
 
-    return jsonify(res), (200 if res["ok"] else 404)
+    return jsonify(res), (200 if res["ok"] else 400 if res.get("code") == "FS_DOPSY_LOCKED" else 404)
 
 
 @manager_api.get("/api/manager/bookings/<int:booking_id>/refunds")

@@ -563,8 +563,10 @@ def _alert_paid_too_late(invoice_row: dict) -> None:
     try:
         from integrations.repo import booking_repo
         rows = booking_repo.get_bookings(list(invoice_row["booking_ids"]))
+        # Confirmed already = paid another way first (cash, QR…): a double payment.
+        double = rows and all(r.get("state") in ("confirmed", "completed") for r in rows)
         client_notify.alert_admin(
-            "оплата пришла после отмены брони",
+            "повторная оплата уже подтверждённой брони" if double else "оплата пришла после отмены брони",
             client_notify.normalize_recipient(invoice_row.get("phone")) or "номер неизвестен",
             f"{client_notify.fmt_slots(rows)} (счёт ApiPay {invoice_row.get('invoice_id')}, "
             f"{client_notify.fmt_amount(invoice_row.get('amount'))})",

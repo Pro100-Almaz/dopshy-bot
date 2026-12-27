@@ -194,20 +194,63 @@ def test_normal_admin_booking_unchanged(api, apipay, outbox):
     assert apipay["created"], "a normal booking still raises its avans invoice"
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: bot API accepts paid_cash on an FS Dopsy row; "
-                                        "it then counts as received money / revenue")
 def test_fs_dopsy_row_refuses_manual_payment(api):
     bid = _fs(api, _slot(1, "2027-10-25")).get_json()["booking_ids"][0]
     api.patch(f"/api/manager/bookings/{bid}", json={"paid_cash": 5000}, headers=_HDR)
     assert float(_listed(api, bid)["paid_received"]) == 0
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: PATCH status moves an FS Dopsy row out of confirmed "
-                                        "(e.g. awaiting_payment → panel shows «Ожидает аванс»)")
 def test_fs_dopsy_state_cannot_be_patched_to_awaiting_payment(api):
     bid = _fs(api, _slot(1, "2027-10-26")).get_json()["booking_ids"][0]
     api.patch(f"/api/manager/bookings/{bid}", json={"status": "awaiting_payment"}, headers=_HDR)
     assert _row(bid)["state"] == "confirmed"
+
+
+def test_fs_dopsy_edit_form_save_keeps_money_and_customer(api):
+    """The edit modal resends every field: notes/time apply, money/customer are dropped."""
+    bid = _fs(api, _slot(1, "2027-10-26", ts="10:00", te="11:00")).get_json()["booking_ids"][0]
+    r = api.patch(f"/api/manager/bookings/{bid}", headers=_HDR, json={
+        "customer_name": "Иван", "phone": _WA, "status": "confirmed", "notes": "турнир",
+        "time_end": "12:00", "price_total": 30000, "paid_cash": 0, "paid_kaspi_qr": 0,
+        "paid_avans": 7000, "discount_id": None})
+    assert r.status_code == 200, r.get_json()
+    row = _row(bid)
+    assert row["notes"] == "турнир" and str(row["time_end"])[:5] == "12:00"
+    assert row["phone"] == _FS and row["customer_name"] == config.FS_DOPSY_NAME
+    assert row["price_total"] == 0 and row["paid_avans"] == 0 and row["state"] == "confirmed"
+
+
+def test_fs_dopsy_patch_to_unpaid_is_400_and_cancel_works(api, monkeypatch):
+    import requests
+    monkeypatch.setattr(requests, "post", lambda *a, **k: pytest.fail("no WhatsApp for FS Dopsy"))
+    bid = _fs(api, _slot(1, "2027-10-26", ts="14:00", te="15:00")).get_json()["booking_ids"][0]
+    r = api.patch(f"/api/manager/bookings/{bid}", json={"status": "unpaid"}, headers=_HDR)
+    assert r.status_code == 400 and r.get_json()["code"] == "FS_DOPSY_LOCKED"
+    r = api.patch(f"/api/manager/bookings/{bid}", json={"status": "cancelled"}, headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    assert _row(bid)["state"] == "cancelled"
+
+
+def test_fs_dopsy_request_payment_refused_before_any_apipay_call(api, apipay, monkeypatch):
+    from integrations import apipay_service
+    monkeypatch.setattr(config, "APIPAY_ENABLED", True)
+    monkeypatch.setattr(apipay_service, "ensure_kaspi_client",
+                        lambda *a, **k: pytest.fail("no ApiPay call for FS Dopsy"))
+    bid = _fs(api, _slot(1, "2027-10-26", ts="16:00", te="17:00")).get_json()["booking_ids"][0]
+    r = api.post(f"/api/manager/bookings/{bid}/request-payment", json={}, headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "NOT_A_HOLD"
+
+
+def test_payment_on_an_already_confirmed_booking_alerts_double_payment(api, apipay, outbox, sent):
+    r = api.post("/api/manager/bookings/batch",
+                 json={"phone": _WA, "customer": "Иван", "slots": [_slot(2, "2027-10-26")]}, headers=_HDR)
+    bid = r.get_json()["booking_ids"][0]
+    assert api.patch(f"/api/manager/bookings/{bid}", json={"status": "confirmed", "paid_cash": 10000},
+                     headers=_HDR).status_code == 200
+    # Manager confirm cancels the invoice; the client pays it anyway (race).
+    _q("UPDATE apipay_invoices SET status = 'pending' WHERE %s = ANY(booking_ids)", bid)
+    _pay(bid)
+    assert [a[0] for a, _ in sent["admin"]] == ["повторная оплата уже подтверждённой брони"]
 
 
 # ---------------------------------------------------------------------------
@@ -226,16 +269,12 @@ def test_report_excludes_unpaid_hold_and_fs_dopsy_money(api, apipay, outbox):
     assert float(_report("2027-10-27")["total_paid_amount"]) == 0
 
 
-@pytest.mark.xfail(strict=True, reason="PRE-EXISTING DEFECT: report total_paid = paid_api + paid_avans, "
-                                        "so an ApiPay-paid avans counts twice (should use paid_received)")
 def test_report_counts_an_apipay_avans_once(api, apipay, outbox):
     bid = _admin_batch(api, "2027-10-28")
     _pay(bid)
     assert float(_report("2027-10-28")["total_paid_amount"]) == config.APIPAY_AVANS_PER_BOOKING
 
 
-@pytest.mark.xfail(strict=True, reason="PRE-EXISTING DEFECT (ТЗ item 4 scope): a manager-confirmed booking "
-                                        "with no payment shows its EXPECTED avans as paid in the report")
 def test_report_does_not_count_an_unpaid_confirmed_booking(api, apipay, outbox):
     bid = _admin_batch(api, "2027-10-29")
     r = api.patch(f"/api/manager/bookings/{bid}", json={"status": "confirmed"}, headers=_HDR)

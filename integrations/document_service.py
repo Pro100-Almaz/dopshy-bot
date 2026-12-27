@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 import config
-from integrations import booking_service
+from integrations import booking_refunds, booking_service
 from integrations.repo import booking_repo
 
 
@@ -132,7 +132,10 @@ def _booking_export_row(row: dict) -> dict:
         "paid_kaspi_qr": _number(paid_kaspi_qr),
         "paid_api": _number(paid_api),
         "paid_avans": _number(paid_avans),
-        "total_paid_amount": _number(paid_cash + paid_kaspi_qr + paid_api + paid_avans),
+        # Same rule as the panel's paid_received: the expected avans counts only
+        # once money actually landed, and never twice with its ApiPay payment.
+        "total_paid_amount": _number(paid_cash + paid_kaspi_qr + paid_api + booking_refunds._received_avans(
+            row.get("state"), paid_avans, paid_api, row.get("first_paid_at"))),
         "state": row.get("state") or "",
         "source": row.get("source") or "",
     }

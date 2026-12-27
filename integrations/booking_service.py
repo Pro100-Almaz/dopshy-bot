@@ -649,6 +649,11 @@ def client_edit_booking(booking_id: int, actor_id: str | None = None, **patch) -
 _MANAGER_PATCH_FIELDS = {"customer_name", "phone", "notes", "price_total", "state", "source", "paid_kaspi_qr", "paid_cash", "paid_avans"}
 _MANAGER_SLOT_FIELDS = ("field", "date", "time_start", "time_end")
 
+# FS Dopsy rows (club's own use, ТЗ item 2): money and the system customer are
+# fixed; edit forms resend them, so they are dropped rather than refused.
+_FS_DOPSY_LOCKED_FIELDS = {"customer_name", "phone", "price_total", "paid_kaspi_qr", "paid_cash", "paid_avans"}
+_FS_DOPSY_STATES = {"confirmed", "cancelled"}
+
 # Manager-editable payment-amount columns → their history template key.
 _PAYMENT_HISTORY_KEYS = {
     "paid_avans":    "manager_avans_change",
@@ -701,6 +706,14 @@ def _discount_edit_gross(fields: dict, recomputed_gross: Decimal | None,
     return gross
 
 
+def _is_fs_dopsy(booking_id: int) -> bool:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT is_fs_dopsy FROM bookings WHERE id = %s", (booking_id,))
+            row = cur.fetchone()
+    return bool(row and row[0])
+
+
 def manager_update_booking(booking_id: int, actor_id: str | None = None, **fields) -> dict:
     """Manager edit of free-edit fields (customer_name, notes, price_total, state, …)
     and slot fields (field, date, time_start, time_end).
@@ -727,6 +740,13 @@ def manager_update_booking(booking_id: int, actor_id: str | None = None, **field
         patch["phone"] = normalize_phone(patch["phone"]) or None
     discount_requested = "discount_id" in fields
     customer_requested = "customer_id" in fields
+    if (_FS_DOPSY_LOCKED_FIELDS & patch.keys() or "state" in patch or discount_requested
+            or customer_requested) and _is_fs_dopsy(booking_id):
+        if patch.get("state", "confirmed") not in _FS_DOPSY_STATES:
+            return _err("FS_DOPSY_LOCKED", "Бронь FS Dopsy можно только отменить.")
+        for k in _FS_DOPSY_LOCKED_FIELDS:
+            patch.pop(k, None)
+        discount_requested = customer_requested = False
     slot = {k: fields[k] for k in _MANAGER_SLOT_FIELDS if k in fields}
     if not patch and not slot and not discount_requested and not customer_requested:
         return _ok({"booking_id": booking_id})

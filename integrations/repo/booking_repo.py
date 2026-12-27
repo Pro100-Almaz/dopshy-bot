@@ -414,7 +414,7 @@ def get_report_bookings_in_range(start: str, end: str, states: tuple) -> list[di
             cur.execute("""
                 SELECT id, field, date, time_start, time_end, customer_name,
                        state, price_total, source,
-                       paid_kaspi_qr, paid_cash, paid_avans
+                       paid_kaspi_qr, paid_cash, paid_avans, first_paid_at
                 FROM bookings
                 WHERE NOT is_test
                   AND date BETWEEN %s AND %s
