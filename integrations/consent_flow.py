@@ -412,7 +412,7 @@ def bill_hold(booking_id: int, *, phone: str | None = None,
     The admin manages the booking, so the offer counts as accepted (consent
     channel 'admin'), exactly like an admin-created booking. In one
     transaction: consent recorded, then either the invoice is queued
-    (awaiting_payment, payment_method='kaspi_invoice', PAYMENT_TTL_SECONDS) or,
+    (awaiting_payment, payment_method='kaspi_invoice', ADMIN_PAYMENT_TTL_SECONDS) or,
     with `link_reason` (no Kaspi / check failed), the hold becomes a payment by
     link (LINK_PAYMENT_TTL_SECONDS). `kaspi_phone` must already have been
     checked. The send and the client's message are the caller's (after commit).
@@ -465,7 +465,7 @@ def bill_hold(booking_id: int, *, phone: str | None = None,
                 "       reserved_until = NOW() + make_interval(secs => %s), "
                 "       updated_at = NOW() "
                 " WHERE id = ANY(%s)",
-                (normalized, config.PAYMENT_TTL_SECONDS, booking_ids))
+                (normalized, config.ADMIN_PAYMENT_TTL_SECONDS, booking_ids))
             queued = apipay_service.queue_invoice(
                 cur, normalized, booking_ids, 1,
                 apipay_service._avans_description(1, customer or booking.get("customer_name")),

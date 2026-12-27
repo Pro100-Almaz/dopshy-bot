@@ -15,7 +15,6 @@ from werkzeug.exceptions import HTTPException
 from flask_cors import CORS
 
 import config
-from integrations import client_notify
 from handlers.message_batcher import enqueue_incoming_message
 from integrations.providers.meta import parse_meta, WhatsappPayloadParserError
 from integrations.providers.ycloud import parser_ycloud
@@ -112,62 +111,8 @@ def _cancel_expired_bookings():
     if not config.POSTGRES_DSN:
         return
     try:
-        from integrations.repo import booking_repo
-        from integrations.sheets import booking_sheets as sheets
-        from integrations.sweeper import cancel_expired_row
-
-        # Bookings held for offer consent (awaiting_consent) the client never
-        # answered: cancelled, and the client told (template outside 24h).
-        try:
-            from integrations import consent_flow
-            consent_flow.expire_stale()
-        except Exception:
-            logger.exception("[CONSENT] Sweep of expired consent requests failed")
-
-        expired = booking_repo.get_expired_bookings(config.BOOKING_SESSION_TTL)
-        if not expired:
-            return
-
-        # Cancel the ApiPay invoices BEFORE releasing the slots — otherwise the
-        # client could still confirm the payment in their Kaspi app for a
-        # booking that no longer exists.
-        #
-        # Done in bulk here, deliberately: cancel_booking_trial below also
-        # cancels invoices, but re-issues one for any booking of the batch that
-        # is still awaiting payment. In a TTL sweep the whole batch expires
-        # together, so the per-booking path would raise a new invoice for a
-        # booking that is about to expire microseconds later — a pointless Kaspi
-        # push to the client. Cancelling up front makes those calls no-ops.
-        from integrations import apipay_service
-        apipay_service.cancel_invoices_for_bookings(
-            [b["id"] for b in expired], reason="ttl_expired")
-
-        for b in expired:
-            cancel_expired_row(b)
-
-        # Only awaiting_payment expiries are user-facing (drafts never reserved a slot).
-        to_notify = [b for b in expired if b["state"] == "awaiting_payment"]
-        logger.info(
-            "[PAYMENT] Auto-cancelled %d expired booking(s): ids=%s (notify=%d)",
-            len(expired), [b["id"] for b in expired], len(to_notify),
-        )
-
-        if to_notify:
-            try:
-                sheets.refresh_all_bookings()
-                sheets.refresh_week_sheet()
-            except Exception as exc:
-                logger.error("[PAYMENT] Sheet refresh failed: %s", exc)
-
-        for b in to_notify:
-            try:
-                # Through client_notify: outside the client's 24h window this
-                # goes out as the `booking_cancelled` template.
-                client_notify.send(b["phone"], "ttl_unpaid", slots=client_notify.fmt_slot(b))
-            except Exception as exc:
-                logger.error("[PAYMENT] Failed to notify %s about cancelled booking %d: %s",
-                             b["phone"], b["id"], exc)
-
+        from integrations.sweeper import sweep_expired_bookings
+        sweep_expired_bookings()
     except Exception as exc:
         logger.error("[PAYMENT] Auto-cancel job failed: %s", exc)
 
@@ -280,21 +225,22 @@ _scheduler.add_job(
     hour=6,
     minute=0,
 )
+# Every minute: the bot-chat avans hold is only 15 minutes (ТЗ item 4).
 _scheduler.add_job(
     _cancel_expired_bookings,
     trigger="interval",
-    minutes=5,
+    minutes=1,
 )
-# Tighter than the TTL sweep: an unsent invoice is a client waiting for a
-# payment request that never arrived, inside a 20-minute reservation window.
+# An unsent invoice is a client waiting for a payment request that never
+# arrived, inside a 15-minute reservation window.
 _scheduler.add_job(
     _sweep_apipay_outbox,
     trigger="interval",
     minutes=1,
 )
 # Each pass only looks at invoices quiet for 5+ minutes, so a paid-but-lost
-# webhook is found well inside the 30-minute reservation window — the client
-# keeps the slot they paid for instead of it being released under them.
+# webhook is found inside the 15-minute reservation window; one found after
+# the release is reinstated by apply_paid if the slot is still free.
 _scheduler.add_job(
     _reconcile_apipay,
     trigger="interval",

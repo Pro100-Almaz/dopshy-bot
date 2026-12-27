@@ -177,7 +177,11 @@ BOOKING_TIMEZONE: str = os.getenv("BOOKING_TIMEZONE", "Asia/Almaty")
 BOOKING_SESSION_TTL: int = int(os.getenv("BOOKING_SESSION_TTL", "1800"))  # seconds (30 min)
 # Academy trial signup: a draft untouched for TRIAL_DRAFT_KEEP_SECONDS is cancelled.
 TRIAL_DRAFT_KEEP_SECONDS: int = int(os.getenv("TRIAL_DRAFT_KEEP_SECONDS", "7200"))  # 120 minutes
-PAYMENT_TTL_SECONDS: int = int(os.getenv("PAYMENT_TTL_SECONDS", "3600"))  # 1 hour
+# Bot-chat ApiPay avans hold (ТЗ item 4): unpaid after this → slot released.
+PAYMENT_TTL_SECONDS: int = int(os.getenv("PAYMENT_TTL_SECONDS", "900"))  # 15 minutes
+# Avans invoices raised by an admin or the website (and a billed 24h hold) —
+# outside the bot chat. The panel/site usually send their own reserved_until.
+ADMIN_PAYMENT_TTL_SECONDS: int = int(os.getenv("ADMIN_PAYMENT_TTL_SECONDS", "3600"))  # 1 hour
 KASPI_PAYMENT_URL: str = os.getenv("KASPI_PAYMENT_URL", "https://pay.kaspi.kz/pay/z7xcvrgq")
 # Public offer (оферта). The client must agree to it before any ApiPay invoice
 # is raised — see integrations/consent_flow.py.
@@ -302,6 +306,17 @@ def _allow_key(phone: str | None) -> str:
 
 BOT_ONLY_NUMBERS: frozenset[str] = frozenset(
     k for k in (_allow_key(p) for p in os.getenv("BOT_ONLY_NUMBERS", "").split(",")) if k)
+
+
+# ТЗ item 2: the system customer every «FS Dopsy» internal booking belongs to.
+# Must stay a number nobody owns — the bot never messages it (whatsapp_client).
+FS_DOPSY_NAME: str = os.getenv("FS_DOPSY_NAME", "FS Dopsy")
+FS_DOPSY_PHONE: str = os.getenv("FS_DOPSY_PHONE", "70000000000")
+
+
+def is_fs_dopsy_phone(phone: str | None) -> bool:
+    key = _allow_key(phone)
+    return bool(key) and key == _allow_key(FS_DOPSY_PHONE)
 
 
 def bot_number_allowed(phone: str | None) -> bool:

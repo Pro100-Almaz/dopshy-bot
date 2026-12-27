@@ -32,6 +32,7 @@ invoice and is flagged for a manual refund.
 import logging
 import uuid
 
+import psycopg2.errors
 import psycopg2.extras
 
 import config
@@ -557,14 +558,33 @@ def _flag_paid_too_late(cur, invoice_id, amount, booking_ids: list[int]) -> None
         f"Оплачен после отмены броней {booking_ids} — нужен возврат {amount}₸")
 
 
+def _alert_paid_too_late(invoice_row: dict) -> None:
+    """The admin must refund by hand (see _flag_paid_too_late). Never raises."""
+    try:
+        from integrations.repo import booking_repo
+        rows = booking_repo.get_bookings(list(invoice_row["booking_ids"]))
+        client_notify.alert_admin(
+            "оплата пришла после отмены брони",
+            client_notify.normalize_recipient(invoice_row.get("phone")) or "номер неизвестен",
+            f"{client_notify.fmt_slots(rows)} (счёт ApiPay {invoice_row.get('invoice_id')}, "
+            f"{client_notify.fmt_amount(invoice_row.get('amount'))})",
+            action="Верните аванс через кабинет ApiPay.")
+    except Exception:  # noqa: BLE001
+        logger.exception("[APIPAY] Алерт о поздней оплате счёта %s не отправлен",
+                         invoice_row.get("invoice_id"))
+
+
 def apply_paid(cur, invoice_row: dict) -> list[int]:
     """Confirm every awaiting_payment booking the invoice covers.
 
     Runs on the caller's cursor, inside the same transaction that claimed the
     status — see `apply_webhook_status`.
 
-    Returns the ids actually transitioned — empty if a manager already
-    confirmed them or the TTL sweeper released them first.
+    Returns the ids actually transitioned. A payment landing after the TTL
+    release (state 'unpaid') gets the booking back when its slot is still
+    free; otherwise — slot rebooked, booking cancelled or already confirmed —
+    nothing changes, the invoice is flagged for a manual refund and
+    `after_transition` alerts the admin.
     """
     booking_ids = list(invoice_row["booking_ids"] or [])
     if not booking_ids:
@@ -579,9 +599,28 @@ def apply_paid(cur, invoice_row: dict) -> list[int]:
         (booking_ids,),
     )
     confirmed = [r["id"] for r in cur.fetchall()]
+    old_state = "awaiting_payment"
     if not confirmed:
-        _flag_paid_too_late(cur, invoice_id, amount, booking_ids)
-        return []
+        # The savepoint keeps the webhook transaction (and its claim) alive
+        # when the slot was rebooked meanwhile and the EXCLUDE constraint fires.
+        cur.execute("SAVEPOINT late_paid")
+        try:
+            cur.execute(
+                "UPDATE bookings SET state = 'confirmed', updated_at = NOW() "
+                " WHERE id = ANY(%s) AND state = 'unpaid' RETURNING id",
+                (booking_ids,),
+            )
+            confirmed = [r["id"] for r in cur.fetchall()]
+            cur.execute("RELEASE SAVEPOINT late_paid")
+        except psycopg2.errors.ExclusionViolation:
+            cur.execute("ROLLBACK TO SAVEPOINT late_paid")
+            confirmed = []
+        if not confirmed:
+            _flag_paid_too_late(cur, invoice_id, amount, booking_ids)
+            return []
+        old_state = "unpaid"
+        logger.warning("[APIPAY] Счёт %s оплачен после снятия броней %s — брони восстановлены",
+                       invoice_id, confirmed)
 
     # One payments row per booking, splitting the invoice total evenly —
     # transaction_ref is UNIQUE, so a redelivered webhook cannot double-book.
@@ -599,7 +638,10 @@ def apply_paid(cur, invoice_row: dict) -> list[int]:
                       note=f"apipay invoice={invoice_id} kaspi={kaspi_id}")
         _record_history(cur, bid, _HISTORY_SOURCE, key="apipay_paid",
                         amount=_fmt_amount(share), invoice_id=invoice_id)
-        _record_status_change(cur, bid, "awaiting_payment", "confirmed")
+        _record_status_change(cur, bid, old_state, "confirmed")
+        if old_state == "unpaid":
+            _record_history(cur, bid, _HISTORY_SOURCE,
+                            description="Оплата пришла после снятия брони — бронь восстановлена")
 
     logger.info("[APIPAY] Счёт %s оплачен (kaspi=%s) — подтверждены брони %s",
                 invoice_id, kaspi_id, confirmed)
@@ -779,7 +821,9 @@ def after_transition(invoice_row: dict, booking_ids: list[int],
         if status == apipay_client.STATUS_REFUNDED:
             notify_refunded(invoice_row)
         return
-    if paid:
+    if paid and invoice_row.get("booking_ids") and not booking_ids:
+        _alert_paid_too_late(invoice_row)
+    elif paid:
         notify_paid(invoice_row, booking_ids)
     elif released:
         notify_unpaid(invoice_row, booking_ids, status or "")

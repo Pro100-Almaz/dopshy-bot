@@ -113,9 +113,13 @@ def update_draft(bot_name: str, object_id: int, state: str = 'draft', **patch) -
 
 def cancel_booking_trial(bot_name: str, object_id: int, actor_type: str = "chatbot:Бот",
                    actor_id: str | None = None, reason: str | None = None,
-                   target_state: str = "cancelled") -> dict:
+                   target_state: str = "cancelled", only_expired: bool = False) -> dict:
     """Cancel a booking (DRAFT or AWAITING_PAYMENT or CONFIRMED). Releases the slot
-    and clears any conversation session still referencing it."""
+    and clears any conversation session still referencing it.
+
+    `only_expired` (TTL sweeper): move the row only if it is STILL an
+    awaiting_payment hold past reserved_until — a booking paid or confirmed
+    after the sweeper read it must keep its slot."""
     table_name = "bookings" if bot_name == "dopsy_bot" else "academy_trials"
     cancelled = False
     row = None
@@ -132,9 +136,18 @@ def cancel_booking_trial(bot_name: str, object_id: int, actor_type: str = "chatb
                     )
                 """
                 params = (object_id, object_id)
-            cur.execute(f"SELECT state FROM {table_name} WHERE id = %s", (object_id,))
+            if only_expired:
+                # Row-locked, so a payment committing meanwhile is either
+                # seen here (skip) or waits and then finds the row released.
+                cur.execute(f"SELECT state, reserved_until < NOW() AS expired FROM {table_name} "
+                            "WHERE id = %s FOR UPDATE", (object_id,))
+            else:
+                cur.execute(f"SELECT state FROM {table_name} WHERE id = %s", (object_id,))
             _prev = cur.fetchone()
             old_state = _prev["state"] if _prev else None
+            if only_expired and not (old_state == "awaiting_payment" and _prev["expired"]):
+                return _ok({"object_id": object_id, "cancelled": False},
+                           message="Бронь уже не ожидает оплаты.")
             # The id/group_transition alternatives are bracketed as ONE term, so
             # the terminal-state guard covers both. Without the brackets AND
             # binds tighter than OR, `id = %s` matches on its own, and a second

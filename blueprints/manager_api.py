@@ -193,6 +193,13 @@ def _combine_bookings_payments(bookings: list[dict], payments: list[dict]) -> li
         booking["last_receipt_date"] = latest_receipt.get(bid)
         for p in ("paid_kaspi_qr", "paid_cash", "paid_avans"):
             booking[p] = booking.get(p) or 0
+        # Money that really arrived (ТЗ item 4): 0 while the avans is only
+        # expected; the avans is not counted twice once ApiPay paid it.
+        booking["paid_received"] = (
+            booking["paid_api"] + Decimal(str(booking["paid_kaspi_qr"]))
+            + Decimal(str(booking["paid_cash"]))
+            + booking_refunds._received_avans(booking.get("state"), booking["paid_avans"],
+                                              booking["paid_api"], booking.get("first_paid_at")))
     return bookings
 
 
@@ -696,6 +703,9 @@ def create_booking():
     if not all(body.get(k) for k in required) or (repeat != "none" and not end_date):
         return jsonify({"ok": False, "code": "INVALID",
                         "message": "field, date, time_start, time_end are required."}), 400
+    if body.get("fs_dopsy"):
+        return jsonify({"ok": False, "code": "INVALID",
+                        "message": "FS Dopsy бронь создаётся через /api/manager/bookings/batch."}), 400
 
     # AVANS: with ApiPay on, a one-off booking for a client with a phone is
     # billed an avans. The admin books on the client's behalf, so the offer
@@ -777,6 +787,20 @@ def _hold_without_payment_hook(source: str):
             )
         return {"hold_without_payment": True}
 
+    return hook
+
+
+def _fs_dopsy_hook(source: str):
+    """ТЗ item 2: flag the new rows as the club's own «FS Dopsy» use and audit it."""
+    def hook(cur, ctx: dict) -> dict:
+        cur.execute(
+            "UPDATE bookings SET is_fs_dopsy = TRUE, paid_avans = 0, updated_at = NOW() "
+            "WHERE id = ANY(%s)", (list(ctx["booking_ids"]),))
+        for booking_id in ctx["booking_ids"]:
+            history_repo._record_history(
+                cur, booking_id, source,
+                description="Бронь FS Dopsy (внутренняя, 0 ₸): без аванса, счёта и сообщений клиенту")
+        return {"fs_dopsy": True}
     return hook
 
 
@@ -878,6 +902,23 @@ def _create_bookings_batch(body: dict) -> tuple[dict, int]:
     if not isinstance(hold_without_payment, bool):
         return {"ok": False, "code": "INVALID",
                 "message": "hold_without_payment must be a boolean."}, 400
+    fs_dopsy = body.get("fs_dopsy", False)
+    if not isinstance(fs_dopsy, bool):
+        return {"ok": False, "code": "INVALID", "message": "fs_dopsy must be a boolean."}, 400
+    if fs_dopsy:
+        if hold_without_payment or body.get("consent") is not None or body.get("channel") == "site":
+            return {"ok": False, "code": "INVALID",
+                    "message": "FS Dopsy бронь не может быть удержанием или бронью с сайта."}, 400
+        # The club's own use of the field: always the system customer, free,
+        # no avans/discount — whatever client fields the caller sent.
+        slots = body.get("slots")
+        body = {
+            "slots": [{k: v for k, v in s.items() if k != "discount_id"} if isinstance(s, dict) else s
+                      for s in slots] if isinstance(slots, list) else slots,
+            "customer": config.FS_DOPSY_NAME, "phone": config.FS_DOPSY_PHONE,
+            "notes": body.get("notes"), "price_total": 0, "prepayment": 0, "reserved_until": 0,
+            "source": body.get("source") or body.get("updated_by") or "Неизвестен",
+        }
     consent = body.get("consent")
     is_site = consent is not None or body.get("channel") == "site"
     if not hold_without_payment and is_site and not (
@@ -931,12 +972,16 @@ def _create_bookings_batch(body: dict) -> tuple[dict, int]:
     link_reason = None
     consent_channel = "site"
     state = "awaiting_payment"
-    reserved_until = body.get("reserved_until", max(1, config.PAYMENT_TTL_SECONDS // 60))
+    reserved_until = body.get("reserved_until", max(1, config.ADMIN_PAYMENT_TTL_SECONDS // 60))
     if hold_without_payment:
         # A 24-hour administrative hold is intentionally detached from ApiPay.
         reserved_until = 24 * 60
         invoice_hook = _hold_without_payment_hook(
             body.get("source") or body.get("updated_by") or "manager")
+    elif fs_dopsy:
+        # Confirmed at once: never billed, never swept (get_expired_bookings).
+        state = "confirmed"
+        invoice_hook = _fs_dopsy_hook(body["source"])
     elif config.APIPAY_ENABLED and chargeable_slots:
         if not phone:
             return {"ok": False, "code": "INVALID",
@@ -1042,7 +1087,7 @@ def _create_bookings_batch(body: dict) -> tuple[dict, int]:
                         link_reason = "check_failed"
                     # else: a webhook shows the send landed after all — the
                     # invoice is live, the bookings stay as they are.
-                    return _batch_success(body, res, phone, kaspi_phone, link_reason)
+                    return _batch_success(body, res, phone, kaspi_phone, link_reason, reserved_until)
                 cancelled = apipay_service.rollback_failed_send(
                     queued, str(exc),
                     booking_ids=(res.get("data") or {}).get("booking_ids") or [],
@@ -1059,7 +1104,7 @@ def _create_bookings_batch(body: dict) -> tuple[dict, int]:
                     "cancelled_booking_ids": cancelled,
                 }, 502
 
-        return _batch_success(body, res, phone, kaspi_phone, link_reason)
+        return _batch_success(body, res, phone, kaspi_phone, link_reason, reserved_until)
 
     # Conflict ->  409 with the precise collision list the FE renders.
     if res.get("error") == "conflict":
@@ -1071,7 +1116,8 @@ def _create_bookings_batch(body: dict) -> tuple[dict, int]:
     return res, 409
 
 
-def _batch_success(body: dict, res: dict, phone, kaspi_phone, link_reason) -> tuple[dict, int]:
+def _batch_success(body: dict, res: dict, phone, kaspi_phone, link_reason,
+                   ttl_minutes: int) -> tuple[dict, int]:
     """Sheet write, the client's WhatsApp message and the 200 payload for a
     committed batch. The message says how to pay and that booking means
     accepting the offer (website and admin bookings have no consent dialog)."""
@@ -1089,7 +1135,7 @@ def _batch_success(body: dict, res: dict, phone, kaspi_phone, link_reason) -> tu
         _notify_site_booking(phone, data, "booking_created_invoice_offer",
                              amount=client_notify.fmt_amount(invoice["amount"]),
                              kaspi_phone=consent_flow.display_phone(invoice["phone"]),
-                             ttl=config.PAYMENT_TTL_SECONDS // 60)
+                             ttl=ttl_minutes)
     elif data.get("link"):
         payment = {"method": "link", "url": config.KASPI_PAYMENT_URL,
                    "amount": data["link"]["amount"], "reason": link_reason}
@@ -1112,6 +1158,7 @@ def _batch_success(body: dict, res: dict, phone, kaspi_phone, link_reason) -> tu
             # How the client pays: Kaspi invoice or link.
             "payment": payment,
             "hold_without_payment": bool(data.get("hold_without_payment")),
+            "fs_dopsy": bool(data.get("fs_dopsy")),
             "data": data}, 200
 
 
@@ -1197,7 +1244,8 @@ def request_payment_for_hold(booking_id: int):
                 data["link"] = link
                 link_reason = "check_failed"
     payload, status = _batch_success({"customer": booking.get("customer_name")},
-                                     {"data": data}, contact, kaspi_phone, link_reason)
+                                     {"data": data}, contact, kaspi_phone, link_reason,
+                                     config.ADMIN_PAYMENT_TTL_SECONDS // 60)
     return jsonify(payload), status
 
 
@@ -1786,6 +1834,8 @@ def list_registered_customers():
         row = customer_discount_repo.get_customer_by_phone(phone)
         return jsonify({"ok": True, "data": _serialize(row) if row else None}), 200
     rows = customer_discount_repo.list_customers(request.args.get("search"))
+    # The «FS Dopsy» system customer is not a client (ТЗ item 2).
+    rows = [r for r in rows if not config.is_fs_dopsy_phone(r.get("phone"))]
     return jsonify({"ok": True, "data": [_serialize(row) for row in rows]}), 200
 
 

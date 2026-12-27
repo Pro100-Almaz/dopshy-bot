@@ -9,14 +9,18 @@ from integrations.repo.utils import phone_variants
 logger = logging.getLogger(__name__)
 
 
-def cancel_expired_row(b: dict) -> None:
+def cancel_expired_row(b: dict) -> bool:
     """Cancel one expired booking, then drop the client's Bot-1 chat history so a
-    stale time from the abandoned conversation cannot resurface in a new one."""
+    stale time from the abandoned conversation cannot resurface in a new one.
+
+    True only when THIS call released the row — an awaiting_payment booking
+    paid (or released by the other worker) since it was read is left alone."""
     pid = config.WHATSAPP_PHONE_NUMBER_ID_BOT_1
-    target = "unpaid" if b.get("state") == "awaiting_payment" else "cancelled"
-    postgres.cancel_booking_trial(
+    hold = b.get("state") == "awaiting_payment"
+    res = postgres.cancel_booking_trial(
         config.BOT_CONFIGS[pid]['name'], b["id"],
-        actor_type="system", reason="ttl_expired", target_state=target,
+        actor_type="system", reason="ttl_expired",
+        target_state="unpaid" if hold else "cancelled", only_expired=hold,
     )
     # bookings.phone is digits-only; the live chat key uses the raw sender id
     # (Meta: digits, YCloud: '+digits'), so clear every spelling.
@@ -25,6 +29,67 @@ def cancel_expired_row(b: dict) -> None:
             clear_history(f"{pid}:{variant}")
         except Exception as exc:
             logger.error("[SWEEPER] clear_history failed for booking %s: %s", b["id"], exc)
+    return isinstance(res, dict) and bool((res.get("data") or {}).get("cancelled"))
+
+
+def sweep_expired_bookings() -> None:
+    """Release expired awaiting_payment holds + abandoned drafts, tell the clients.
+
+    Runs every minute in every gunicorn worker (app.py): a client is told only
+    about a row this worker itself released, so never twice, and never about a
+    booking paid between the SELECT and the release."""
+    from integrations import apipay_service, client_notify, consent_flow
+    from integrations.repo import booking_repo
+    from integrations.sheets import booking_sheets as sheets
+
+    # Bookings held for offer consent (awaiting_consent) the client never
+    # answered: cancelled, and the client told (template outside 24h).
+    try:
+        consent_flow.expire_stale()
+    except Exception:
+        logger.exception("[CONSENT] Sweep of expired consent requests failed")
+
+    expired = booking_repo.get_expired_bookings(config.BOOKING_SESSION_TTL)
+    if not expired:
+        return
+
+    # Cancel the ApiPay invoices BEFORE releasing the slots — otherwise the
+    # client could still confirm the payment in their Kaspi app for a
+    # booking that no longer exists.
+    #
+    # Done in bulk here, deliberately: cancel_booking_trial below also
+    # cancels invoices, but re-issues one for any booking of the batch that
+    # is still awaiting payment. In a TTL sweep the whole batch expires
+    # together, so the per-booking path would raise a new invoice for a
+    # booking that is about to expire microseconds later — a pointless Kaspi
+    # push to the client. Cancelling up front makes those calls no-ops.
+    # A payment that still lands is handled by apipay_service.apply_paid.
+    apipay_service.cancel_invoices_for_bookings(
+        [b["id"] for b in expired], reason="ttl_expired")
+
+    # Only awaiting_payment expiries are user-facing (drafts never reserved a slot).
+    to_notify = [b for b in expired
+                 if cancel_expired_row(b) and b["state"] == "awaiting_payment"]
+    logger.info(
+        "[PAYMENT] Auto-cancelled expired booking(s): ids=%s (notify=%d)",
+        [b["id"] for b in expired], len(to_notify),
+    )
+
+    if to_notify:
+        try:
+            sheets.refresh_all_bookings()
+            sheets.refresh_week_sheet()
+        except Exception as exc:
+            logger.error("[PAYMENT] Sheet refresh failed: %s", exc)
+
+    for b in to_notify:
+        try:
+            # Through client_notify: outside the client's 24h window this
+            # goes out as the `booking_cancelled` template.
+            client_notify.send(b["phone"], "ttl_unpaid", slots=client_notify.fmt_slot(b))
+        except Exception as exc:
+            logger.error("[PAYMENT] Failed to notify %s about cancelled booking %d: %s",
+                         b["phone"], b["id"], exc)
 
 
 # A file came in from a client with an unpaid booking (ТЗ item 5): the bot did

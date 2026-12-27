@@ -30,7 +30,7 @@ def get_all_bookings(page: int| None = None, search: str | None = None) -> list[
                        paid_kaspi_qr, paid_cash, paid_avans, created_at, updated_at, group_transition,
                        customer_id, discount_id, discount_amount, price_before_discount,
                        kaspi_phone, consent_at, consent_channel, consent_text_version, offer_version, payment_method,
-                       first_paid_at,
+                       first_paid_at, is_fs_dopsy,
                        (SELECT COALESCE(SUM(r.amount), 0) FROM booking_refunds r
                          WHERE r.booking_id = bookings.id
                            AND r.state IN ('recorded', 'refunded')) AS refunded_total,
@@ -366,7 +366,7 @@ def get_bookings_in_range(start: str, end: str, states: tuple = ("awaiting_payme
                        paid_kaspi_qr, paid_cash, paid_avans, created_at, updated_at, group_transition,
                        customer_id, discount_id, discount_amount, price_before_discount,
                        kaspi_phone, consent_at, consent_channel, consent_text_version, offer_version, payment_method,
-                       first_paid_at,
+                       first_paid_at, is_fs_dopsy,
                        (SELECT COALESCE(SUM(r.amount), 0) FROM booking_refunds r
                          WHERE r.booking_id = bookings.id
                            AND r.state IN ('recorded', 'refunded')) AS refunded_total,
@@ -438,7 +438,7 @@ def get_booking(booking_id: int) -> dict | None:
                        paid_kaspi_qr, paid_cash, paid_avans, created_at, updated_at,
                        group_transition, customer_id, discount_id, discount_amount, price_before_discount,
                        kaspi_phone, consent_at, consent_channel, consent_text_version, offer_version, payment_method,
-                       first_paid_at,
+                       first_paid_at, is_fs_dopsy,
                        (SELECT COALESCE(SUM(r.amount), 0) FROM booking_refunds r
                          WHERE r.booking_id = bookings.id
                            AND r.state IN ('recorded', 'refunded')) AS refunded_total,
@@ -562,7 +562,11 @@ def get_expired_bookings(session_ttl_seconds: int) -> list[dict]:
                 SELECT id, state, date, field, format, time_start, time_end, phone, customer_name
                 FROM bookings
                 WHERE NOT is_test
-                  AND ((state = 'awaiting_payment' AND reserved_until < NOW())
+                  AND ((state = 'awaiting_payment' AND reserved_until < NOW()
+                        -- never auto-released: FS Dopsy and contract bookings (ТЗ items 2-4)
+                        AND NOT is_fs_dopsy
+                        AND NOT EXISTS (SELECT 1 FROM contract_bookings cb
+                                         WHERE cb.booking_id = bookings.id))
                        OR (state = 'draft' AND created_at < NOW() - make_interval(secs => %s)))
             """, (session_ttl_seconds,))
             return [dict(r) for r in cur.fetchall()]

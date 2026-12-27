@@ -72,6 +72,10 @@ def send_text_message(channel: OutboundChannel, to: str, text: str) -> dict:
     if not config.bot_number_allowed(to):
         logger.warning("Outbound to %s refused — not in BOT_ONLY_NUMBERS", to)
         return {"messages": [{"id": "refused-not-allowlisted"}]}
+    # «FS Dopsy» system customer (ТЗ item 2): not a person, never messaged.
+    if config.is_fs_dopsy_phone(to):
+        logger.info("Outbound to FS Dopsy number %s skipped", to)
+        return {"messages": [{"id": "refused-fs-dopsy"}]}
 
     # Context-free backstop. contextvars can be lost (a raw threading.Thread, a
     # scheduler job acting on a sandbox row), and the ambient flag is then gone.
@@ -166,6 +170,9 @@ def send_template_message(channel: OutboundChannel, to: str, name: str,
     if not config.bot_number_allowed(to):
         logger.warning("Template to %s refused — not in BOT_ONLY_NUMBERS", to)
         return {"messages": [{"id": "refused-not-allowlisted"}]}
+    if config.is_fs_dopsy_phone(to):
+        logger.info("Template to FS Dopsy number %s skipped", to)
+        return {"messages": [{"id": "refused-fs-dopsy"}]}
     if is_test_phone(to):
         logger.error("Refusing template send to console test phone %s.", to)
         return {"messages": [{"id": "refused-test-phone"}]}
