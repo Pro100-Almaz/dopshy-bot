@@ -139,7 +139,6 @@ def test_fs_dopsy_listed_in_range_with_flag_and_no_money(api):
     assert float(row["price_total"]) == 0
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT R2-1: FS Dopsy system number listed in /api/manager/contacts")
 def test_fs_dopsy_not_listed_in_contacts(api):
     _fs(api, _slot(1, "2028-01-22"))
     data = api.get("/api/manager/contacts?filter=booking", headers=_HDR).get_json()

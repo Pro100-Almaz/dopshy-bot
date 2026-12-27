@@ -2028,7 +2028,7 @@ def list_contacts():
 
     def _touch(phone: str) -> dict | None:
         key = normalize_phone(phone)
-        if not key:
+        if not key or config.is_fs_dopsy_phone(key):  # system customer, not a contact
             return None
         entry = contacts.get(key)
         if entry is None:
