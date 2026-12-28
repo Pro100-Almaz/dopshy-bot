@@ -341,12 +341,14 @@ def cancel_all_bookings(booking_id: int, actor_type: str = "chatbot:Бот",
             _prev = cur.fetchone()
             # The target and its day-crossing partner: the 026 trigger moves both,
             # so either one closed refuses the call (as cancel_booking_trial does).
+            # Lock both halves unconditionally, then check: locking only closed
+            # rows let a partner close in between and still be cancelled.
             cur.execute(
-                "SELECT 1 FROM bookings WHERE closed_at IS NOT NULL AND (id = %s OR "
-                "group_transition = (SELECT group_transition FROM bookings WHERE id = %s)) FOR UPDATE",
+                "SELECT closed_at FROM bookings WHERE id = %s OR (group_transition IS NOT NULL AND "
+                "group_transition = (SELECT group_transition FROM bookings WHERE id = %s)) ORDER BY id FOR UPDATE",
                 (booking_id, booking_id),
             )
-            if cur.fetchone():
+            if any(r["closed_at"] for r in cur.fetchall()):
                 return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
             cur.execute(
                 "UPDATE bookings SET state = 'cancelled', updated_at = NOW() FROM bookings "
@@ -1010,7 +1012,8 @@ def _money_arg(value, positive: bool = False) -> Decimal | None:
         d = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         return None
-    if not d.is_finite() or d < 0 or (positive and d == 0):
+    # 99,999,999: the backend's cap, well under NUMERIC(12,2).
+    if not d.is_finite() or d < 0 or d > 99_999_999 or (positive and d == 0):
         return None
     return d
 

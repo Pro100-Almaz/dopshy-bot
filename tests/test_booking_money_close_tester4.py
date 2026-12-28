@@ -15,8 +15,6 @@ from tests.test_booking_money_close_tester2 import _crossing
 from tests.test_consent import _HDR, _row, api, apipay, outbox  # noqa: F401
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: cancel_all_bookings locks only rows already closed; "
-                   "a partner closed inside the window is cancelled by the 026 trigger")
 def test_series_delete_racing_a_close_of_the_partner_keeps_it(api, apipay, cancelled_invoices):
     """Another session closes the day-crossing partner between the closed-check
     and the UPDATE (simulated by holding the partner's row lock, then closing)."""
@@ -39,8 +37,6 @@ def test_series_delete_racing_a_close_of_the_partner_keeps_it(api, apipay, cance
     assert _row(second)["state"] == "confirmed", "a closed booking was cancelled"
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT (bot-direct only; backend caps at 99,999,999): "
-                   "amounts above NUMERIC(12,2) give 500 instead of 400")
 def test_huge_amounts_are_a_400_not_a_500(api, apipay, cancelled_invoices):
     bid = _batch(api, "2028-05-02")
     _to_past(bid)

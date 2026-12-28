@@ -79,3 +79,33 @@ UPDATE bookings b
    AND NOT b.is_fs_dopsy
    AND NOT EXISTS (SELECT 1 FROM contract_bookings cb WHERE cb.booking_id = b.id)
    AND b.end_at < (date_trunc('day', NOW() AT TIME ZONE 'Asia/Almaty') AT TIME ZONE 'Asia/Almaty');
+
+-- A closed half of a day-crossing game keeps its state: the 026 sync trigger
+-- never rewrites it, whichever cancel path moves the open partner.
+CREATE OR REPLACE FUNCTION bookings_sync_group_transition() RETURNS trigger AS $$
+BEGIN
+    IF current_setting('app.syncing_group_transition', true) = 'true' THEN
+        RETURN NEW;
+    END IF;
+
+    IF NEW.group_transition IS NOT NULL AND (
+        OLD.state IS DISTINCT FROM NEW.state OR
+        OLD.source IS DISTINCT FROM NEW.source OR
+        OLD.customer_name IS DISTINCT FROM NEW.customer_name OR
+        OLD.field IS DISTINCT FROM NEW.field
+    ) THEN
+        PERFORM set_config('app.syncing_group_transition', 'true', true);
+        UPDATE bookings SET
+            state         = NEW.state,
+            source        = NEW.source,
+            customer_name = NEW.customer_name,
+            field         = NEW.field,
+            updated_at    = NOW()
+        WHERE group_transition = NEW.group_transition
+          AND id != NEW.id
+          AND closed_at IS NULL;
+        PERFORM set_config('app.syncing_group_transition', 'false', true);
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
