@@ -335,10 +335,12 @@ def cancel_all_bookings(booking_id: int, actor_type: str = "chatbot:Бот",
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
-                "SELECT state, date, customer_name, phone FROM bookings WHERE id = %s",
+                "SELECT state, date, customer_name, phone, closed_at FROM bookings WHERE id = %s FOR UPDATE",
                 (booking_id,),
             )
             _prev = cur.fetchone()
+            if _prev and _prev["closed_at"] is not None:
+                return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
             cur.execute(
                 "UPDATE bookings SET state = 'cancelled', updated_at = NOW() FROM bookings "
                 "target WHERE target.id = %s AND "
@@ -346,6 +348,10 @@ def cancel_all_bookings(booking_id: int, actor_type: str = "chatbot:Бот",
                 "OR bookings.group_repetition = target.group_repetition "
                 "OR bookings.group_transition = target.group_transition) "
                 "AND bookings.date >= target.date AND bookings.state NOT IN ('cancelled', 'failed', 'unpaid') "
+                # Closed rows keep their money — and so does a closed half the
+                # 026 trigger would cancel along with its open partner.
+                "AND bookings.closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM bookings p "
+                "WHERE p.group_transition = bookings.group_transition AND p.closed_at IS NOT NULL) "
                 "RETURNING bookings.id",
                 (booking_id,),
             )
@@ -826,7 +832,9 @@ def manager_update_booking(booking_id: int, actor_id: str | None = None, **field
                         discount_requested = False
                     recompute_price = bool(slot) and "price_total" not in patch
 
-                if old["group_transition"] and ("state" in patch or slot):
+                moves_partner = ("state" in patch and not _same_value("state", old.get("state"), patch["state"])) \
+                    or any(not _same_value(k, old.get(k), v) for k, v in slot.items())
+                if old["group_transition"] and moves_partner:
                     # The 026 trigger copies state/field to the other half of a
                     # day-crossing booking: a closed half must not move with it.
                     cur.execute("SELECT closed_at FROM bookings WHERE group_transition = %s AND id != %s "

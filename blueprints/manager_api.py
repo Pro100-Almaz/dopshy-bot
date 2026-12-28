@@ -1540,10 +1540,6 @@ def _notify_if_rescheduled(before: dict | None, after: dict) -> None:
 def delete_booking(booking_id: int):
     # NB: the parameter name must match the <int:booking_id> route variable —
     # Flask passes it by keyword.
-    current = repo.get_booking(booking_id)
-    if current and current.get("closed_at"):
-        return jsonify({"ok": False, "code": "BOOKING_CLOSED",
-                        "message": "Бронь закрыта — сначала её должен открыть администратор."}), 409
     res = postgres.cancel_booking_trial(bot_name="dopsy_bot",
         object_id=booking_id, actor_type="manager", actor_id=_api_key_actor(), reason="manager_cancel"
     )
@@ -1557,7 +1553,7 @@ def delete_booking(booking_id: int):
             upsert_booking_row(booking_row)
             _single_table_erase(booking_row)
 
-    return jsonify(res), (200 if res["ok"] else 404)
+    return jsonify(res), (200 if res["ok"] else 409 if res.get("code") == "BOOKING_CLOSED" else 404)
 
 @manager_api.delete("/api/manager/bookings/all/<int:booking_id>")
 def delete_repetitive_booking(booking_id: int):
@@ -1577,7 +1573,7 @@ def delete_repetitive_booking(booking_id: int):
             upsert_booking_row(booking_row)
 
     refresh_week_sheet()
-    return jsonify(res), (200 if res["ok"] else 404)
+    return jsonify(res), (200 if res["ok"] else 409 if res.get("code") == "BOOKING_CLOSED" else 404)
 
 @manager_api.post("/api/manager/bookings/daily_refresh")
 def daily_refresh():

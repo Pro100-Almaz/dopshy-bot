@@ -136,6 +136,11 @@ def cancel_booking_trial(bot_name: str, object_id: int, actor_type: str = "chatb
                     )
                 """
                 params = (object_id, object_id)
+                # A closed booking (or the closed half of a day-crossing one,
+                # which the 026 trigger would cancel along) keeps its money.
+                cur.execute(f"SELECT closed_at FROM bookings WHERE (id = %s {extra}) FOR UPDATE", params)
+                if any(r["closed_at"] is not None for r in cur.fetchall()):
+                    return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
             if only_expired:
                 # Row-locked, so a payment committing meanwhile is either
                 # seen here (skip) or waits and then finds the row released.

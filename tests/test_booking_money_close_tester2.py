@@ -3,7 +3,6 @@
 series avans, migration clause (b), FS Dopsy countdown). Real routes, no
 network (the round-1 no_network guard is reused). Defects are strict xfail.
 """
-import pytest
 
 from tests.test_booking_money_close import (  # noqa: F401 — helpers + fixtures
     _batch, _fs, _get, _post, _q, _quiet, _run_migration, _seed, _to_past, cancelled_invoices,
@@ -22,8 +21,6 @@ def _crossing(api, date, field=1):
     return first, second
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: identical state/slot resend on the open half of a "
-                   "day-crossing booking is refused; edit modal and inline edit always resend them")
 def test_open_half_edit_modal_resend_records_cash(api, apipay, cancelled_invoices):
     first, second = _crossing(api, "2028-03-01")
     assert _post(api, first, "close", paid_cash=0, paid_kaspi_qr=0).status_code == 200
@@ -36,17 +33,14 @@ def test_open_half_edit_modal_resend_records_cash(api, apipay, cancelled_invoice
     assert _get(api, second)["paid_cash"] == 4000
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: DELETE on the open half cancels the closed half "
-                   "through the 026 trigger (single DELETE only checks its own closed_at)")
 def test_delete_open_half_leaves_closed_half_alone(api, apipay, cancelled_invoices):
     first, second = _crossing(api, "2028-03-02", field=2)
     assert _post(api, first, "close", paid_cash=5000, paid_kaspi_qr=0).status_code == 200
     r = api.delete(f"/api/manager/bookings/{second}", headers=_HDR)
-    assert r.status_code == 409 or _row(first)["state"] == "confirmed", (r.status_code, _row(first)["state"])
+    assert r.status_code == 409 and r.get_json()["code"] == "BOOKING_CLOSED", r.get_json()
+    assert _row(first)["state"] == "confirmed" and _row(second)["state"] != "cancelled"
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: series DELETE from a closed row cancels it; "
-                   "its recorded money drops out of the arena report")
 def test_series_delete_does_not_cancel_closed_rows(api, apipay, cancelled_invoices):
     r = api.post("/api/manager/bookings/batch",
                  json={"phone": _WA, "slots": [{**_slot(3, "2028-03-06"), "repeat_mode": "weekly",
@@ -55,8 +49,15 @@ def test_series_delete_does_not_cancel_closed_rows(api, apipay, cancelled_invoic
     ids = sorted(r.get_json()["booking_ids"])
     _q("UPDATE bookings SET date = date - 800 WHERE id = %s", ids[0])
     assert _post(api, ids[0], "close", paid_cash=8000, paid_kaspi_qr=0).status_code == 200
-    api.delete(f"/api/manager/bookings/all/{ids[0]}", headers=_HDR)
+    r = api.delete(f"/api/manager/bookings/all/{ids[0]}", headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "BOOKING_CLOSED"
     assert _row(ids[0])["state"] == "confirmed"
+    # From an open row: a closed later row is skipped, the open ones go.
+    _q("UPDATE bookings SET closed_at = NOW() WHERE id = %s", ids[2])
+    before = _row(ids[2])["state"]
+    r = api.delete(f"/api/manager/bookings/all/{ids[1]}", headers=_HDR)
+    assert r.status_code == 200, r.get_json()
+    assert [_row(i)["state"] for i in ids] == ["confirmed", "cancelled", before]
 
 
 def test_reopened_open_half_patch_works_again(api, apipay, cancelled_invoices):
@@ -97,3 +98,11 @@ def test_clause_b_with_no_invoices_at_all_marks_legacy_rows():
        "created_at = NOW() - interval '400 days' WHERE id = %s", legacy)
     _run_migration()
     assert _row(legacy)["avans_received_by"] == "system:migration-077"
+
+
+def test_open_half_real_status_change_still_refused(api, apipay, cancelled_invoices):
+    first, second = _crossing(api, "2028-03-04", field=4)
+    assert _post(api, first, "close", paid_cash=0, paid_kaspi_qr=0).status_code == 200
+    r = api.patch(f"/api/manager/bookings/{second}", json={"status": "cancelled"}, headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "BOOKING_CLOSED"
+    assert _row(first)["state"] == "confirmed"
