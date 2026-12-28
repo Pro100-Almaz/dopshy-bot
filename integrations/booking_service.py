@@ -789,7 +789,7 @@ def manager_update_booking(booking_id: int, actor_id: str | None = None, **field
     history_cols = (["state"] if "state" in patch else []) + \
                    [f for f in _PAYMENT_HISTORY_KEYS if f in patch]
     # closed_at always, under the row lock: a PATCH racing a close must see it.
-    select_cols = set(history_cols) | {"closed_at"}
+    select_cols = set(history_cols) | {"closed_at", "group_transition"}
     select_cols |= (_CLOSED_LOCKED_FIELDS & patch.keys()) | slot.keys()
     if discount_requested:
         select_cols.add("discount_id")
@@ -825,6 +825,15 @@ def manager_update_booking(booking_id: int, actor_id: str | None = None, **field
                             return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
                         discount_requested = False
                     recompute_price = bool(slot) and "price_total" not in patch
+
+                if old["group_transition"] and ("state" in patch or slot):
+                    # The 026 trigger copies state/field to the other half of a
+                    # day-crossing booking: a closed half must not move with it.
+                    cur.execute("SELECT closed_at FROM bookings WHERE group_transition = %s AND id != %s "
+                                "FOR UPDATE", (old["group_transition"], booking_id))
+                    if any(r["closed_at"] is not None for r in cur.fetchall()):
+                        return _err("BOOKING_CLOSED",
+                                    "Вторая часть брони закрыта — сначала её должен открыть администратор.")
 
                 if recompute_price and old:
                     eff_field = int(slot.get("field", old["field"]))
@@ -1545,8 +1554,6 @@ def manager_create_bookings_batch(slots: list[dict], customer: str | None = None
                     return _conflict(conflicts)
 
                 for e in expanded:
-                    # A repeating slot is not charged an avans, so it keeps
-                    # whatever prepayment the caller sent.
                     is_chargeable = (avans_per_booking is not None
                                      and e["repeat_mode"] == "none")
                     ids = _insert_booking_rows(
@@ -1555,7 +1562,10 @@ def manager_create_bookings_batch(slots: list[dict], customer: str | None = None
                         end_date=e["repeat_until"], repeat=e["repeat_mode"],
                         customer=customer, phone=phone, notes=notes,
                         price_total=price_total,
-                        prepayment=avans_share if is_chargeable else prepayment,
+                        # With ApiPay on, an uncharged (repeating) row is never
+                        # billed, so it expects no avans.
+                        prepayment=(avans_share if is_chargeable
+                                    else 0 if avans_per_booking is not None else prepayment),
                         actor_id=actor_id,
                         reserved_until=reserved_until, updated_by=updated_by,
                         state=state,

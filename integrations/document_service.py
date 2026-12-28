@@ -118,7 +118,7 @@ def _booking_export_row(row: dict) -> dict:
     paid_kaspi_qr = _money(row.get("paid_kaspi_qr"))
     paid_api = _money(row.get("paid_api"))
     paid_avans = _money(row.get("paid_avans"))
-    money = booking_refunds.money(row, paid_api)
+    money = booking_refunds.money(row, paid_api, _money(row.get("refunded_total")))
 
     return {
         "id": row.get("id"),

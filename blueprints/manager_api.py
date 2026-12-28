@@ -795,7 +795,7 @@ def _fs_dopsy_hook(source: str):
     """ТЗ item 2: flag the new rows as the club's own «FS Dopsy» use and audit it."""
     def hook(cur, ctx: dict) -> dict:
         cur.execute(
-            "UPDATE bookings SET is_fs_dopsy = TRUE, paid_avans = 0, updated_at = NOW() "
+            "UPDATE bookings SET is_fs_dopsy = TRUE, paid_avans = 0, reserved_until = NULL, updated_at = NOW() "
             "WHERE id = ANY(%s)", (list(ctx["booking_ids"]),))
         for booking_id in ctx["booking_ids"]:
             history_repo._record_history(

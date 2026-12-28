@@ -2,7 +2,7 @@
 """Tester round 1 — owner answers 1-4 through the real routes, with every
 outbound channel recorded: no request may leave the process.
 
-xfail(strict=True) marks a defect found by the tester (see the reason).
+The round-1 defects are fixed (xfail markers removed in round 2).
 """
 import pytest
 
@@ -185,9 +185,6 @@ def test_fs_dopsy_never_red_and_phone_hidden(api, apipay):
     assert _FS not in str(listed)
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: FS Dopsy rows now get reserved_until = NOW()+15 min "
-                   "(the batch no longer passes reserved_until 0 for fs_dopsy); a confirmed, never-swept "
-                   "row shows a payment countdown to any UI that follows the contract's 'use reserved_until'.")
 def test_fs_dopsy_has_no_payment_countdown(api, apipay):
     bid = _fs(api, "2028-01-14")
     left = _secs_left(bid)
@@ -245,9 +242,6 @@ def test_refund_after_close_keeps_sums(api, apipay, cancelled_invoices):
     assert booking_refunds.get_summary(bid)["data"]["paid_total"] == 30000
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: the arena report's remaining ignores refunds "
-                   "(get_report_bookings_in_range has no refunded_total; money(row, paid_api) gets 0), "
-                   "so the report and the bookings list disagree after a refund.")
 def test_report_remaining_matches_list_after_refund(api, apipay, cancelled_invoices):
     bid = _batch(api, "2028-01-20")
     _pay(bid)
@@ -257,9 +251,6 @@ def test_report_remaining_matches_list_after_refund(api, apipay, cancelled_invoi
     assert rep["remaining"] == _get(api, bid)["remaining"]
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: closed lock bypass on day-crossing bookings — PATCH "
-                   "status on the open half syncs state to the CLOSED half via the 026 "
-                   "group_transition trigger (closed row becomes cancelled, money unchanged).")
 def test_closed_half_of_day_crossing_booking_keeps_its_state(api, apipay, cancelled_invoices):
     r = api.post("/api/manager/bookings/batch",
                  json={"phone": _WA, "slots": [_slot(1, "2028-01-18", ts="23:00", te="01:00")]},
@@ -268,8 +259,11 @@ def test_closed_half_of_day_crossing_booking_keeps_its_state(api, apipay, cancel
     first, second = sorted(r.get_json()["booking_ids"])
     _q("UPDATE bookings SET date = date - 400 WHERE id = ANY(%s)", [first, second])
     assert _post(api, first, "close", paid_cash=0, paid_kaspi_qr=0).status_code == 200
-    api.patch(f"/api/manager/bookings/{second}", json={"status": "cancelled"}, headers=_HDR)
-    assert _row(first)["state"] == "confirmed"
+    r = api.patch(f"/api/manager/bookings/{second}", json={"status": "cancelled"}, headers=_HDR)
+    assert r.status_code == 409 and r.get_json()["code"] == "BOOKING_CLOSED"
+    assert _row(first)["state"] == "confirmed" and _row(second)["state"] == "confirmed"
+    # Fields the trigger does not lock (notes) still pass on the open half.
+    assert api.patch(f"/api/manager/bookings/{second}", json={"notes": "x"}, headers=_HDR).status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -292,10 +286,6 @@ def test_backfill_does_not_mark_apipay_era_or_unpaid_rows():
     assert _row(c)["closed_at"] is None                    # unpaid is never closed
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT (backfill): in a mixed admin batch the first row of a "
-                   "repeating series gets paid_avans = the typed prepayment (it is not charged), and has "
-                   "no invoice and payment_method NULL; once cash is entered, clause (b) marks that "
-                   "never-billed avans received → invented money on current-era rows.")
 def test_backfill_does_not_invent_avans_on_series_rows(api, apipay):
     r = api.post("/api/manager/bookings/batch",
                  json={"phone": _WA, "prepayment": 10000,
@@ -304,7 +294,7 @@ def test_backfill_does_not_invent_avans_on_series_rows(api, apipay):
                                   "repeat_until": "2028-02-02"}]}, headers=_HDR)
     assert r.status_code == 200, r.get_json()
     series_first = sorted(r.get_json()["booking_ids"])[1]
-    assert _row(series_first)["paid_avans"] == 10000
+    assert _row(series_first)["paid_avans"] == 0           # never billed → no expected avans
     api.patch(f"/api/manager/bookings/{series_first}", json={"paid_cash": 5000, "status": "confirmed"},
               headers=_HDR)
     _q("UPDATE bookings SET avans_received_at = NULL WHERE id = %s", series_first)

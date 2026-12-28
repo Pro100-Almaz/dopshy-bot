@@ -39,8 +39,10 @@ CREATE TRIGGER bookings_stamp_first_paid_trg
 -- Avans backfill. Only bookings that were paid at all, are not waiting for a
 -- payment, and expect more avans than ApiPay brought in.
 --   (a) a manager typed the received avans («Изменен сумма полученного аванса …»)
---   (b) legacy bookings with no ApiPay invoice and no payment method: their
---       avans was typed at creation as money already taken.
+--   (b) legacy bookings with no ApiPay invoice and no payment method, created
+--       before the first ApiPay invoice: their avans was typed at creation as
+--       money already taken. (ApiPay-era rows without an invoice — repeating
+--       series, holds — never had their avans taken.)
 -- DRY RUN before deploy: run the two SELECTs with COUNT(*) instead of UPDATE.
 UPDATE bookings b
    SET avans_received_at = src.at, avans_received_by = 'system:migration-077'
@@ -60,6 +62,7 @@ UPDATE bookings b
    AND b.first_paid_at IS NOT NULL
    AND b.payment_method IS NULL
    AND NOT EXISTS (SELECT 1 FROM apipay_invoices ai WHERE b.id = ANY(ai.booking_ids))
+   AND b.created_at < COALESCE((SELECT MIN(ai.created_at) FROM apipay_invoices ai), 'infinity')
    AND b.state NOT IN ('draft', 'awaiting_consent', 'awaiting_payment', 'unpaid')
    AND b.paid_avans > COALESCE((SELECT SUM(p.amount) FROM payments p
                                  WHERE p.booking_id = b.id AND p.status = 'accepted'), 0);

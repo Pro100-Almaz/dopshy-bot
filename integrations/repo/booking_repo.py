@@ -418,6 +418,9 @@ def get_report_bookings_in_range(start: str, end: str, states: tuple) -> list[di
                        state, price_total, source,
                        paid_kaspi_qr, paid_cash, paid_avans, first_paid_at, avans_received_at,
                        is_fs_dopsy, end_at, closed_at,
+                       (SELECT COALESCE(SUM(r.amount), 0) FROM booking_refunds r
+                         WHERE r.booking_id = bookings.id
+                           AND r.state IN ('recorded', 'refunded')) AS refunded_total,
                        EXISTS (SELECT 1 FROM contract_bookings cb
                                 WHERE cb.booking_id = bookings.id) AS has_contract
                 FROM bookings

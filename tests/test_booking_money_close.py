@@ -407,7 +407,11 @@ def test_migration_077_backfill_and_auto_close():
        "VALUES (%s, 'm', 'Изменен сумма полученного аванса с 0 на 5000')", typed)
     _q("UPDATE bookings SET payment_method = 'kaspi_invoice' WHERE id = %s", typed)
     legacy = _seed(paid_avans=4000, date="2026-01-03")
-    _q("UPDATE bookings SET first_paid_at = NOW() - interval '3 days' WHERE id = %s", legacy)
+    _q("UPDATE bookings SET first_paid_at = NOW() - interval '3 days', "
+       "created_at = NOW() - interval '1 year' WHERE id = %s", legacy)
+    # Same shape, created in the ApiPay era (a repeating row nobody billed): not marked.
+    series = _seed(paid_avans=4000, date="2026-01-05")
+    _q("UPDATE bookings SET first_paid_at = NOW() - interval '3 days' WHERE id = %s", series)
     never = _seed(paid_avans=4000, date="2026-01-04")
     today = _seed(time_start="00:00", time_end="00:30")
     _q("UPDATE bookings SET date = (NOW() AT TIME ZONE 'Asia/Almaty')::date WHERE id = %s", today)
@@ -420,6 +424,7 @@ def test_migration_077_backfill_and_auto_close():
     assert _row(typed)["avans_received_at"] is not None
     assert _row(legacy)["avans_received_by"] == "system:migration-077"
     assert _row(never)["avans_received_at"] is None
+    assert _row(series)["avans_received_at"] is None
     assert _row(apipay_era)["closed_by"] == "system:migration-077"
     assert _row(apipay_era)["state"] == "confirmed"
     assert _row(today)["closed_at"] is None and _row(fs)["closed_at"] is None
