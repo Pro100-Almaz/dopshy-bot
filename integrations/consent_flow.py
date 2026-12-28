@@ -425,7 +425,7 @@ def bill_hold(booking_id: int, *, phone: str | None = None,
     with _conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
-                "SELECT id, phone, customer_name, state, payment_method, group_transition "
+                "SELECT id, phone, customer_name, state, payment_method, group_transition, closed_at "
                 "FROM bookings WHERE id = %s FOR UPDATE",
                 (booking_id,),
             )
@@ -437,12 +437,16 @@ def bill_hold(booking_id: int, *, phone: str | None = None,
                         "message": "Бронь не является 24-часовым удержанием без оплаты."}
 
             cur.execute(
-                "SELECT id FROM bookings WHERE id = %s OR "
+                "SELECT id, closed_at FROM bookings WHERE id = %s OR "
                 " (group_transition IS NOT NULL AND group_transition = %s) "
                 "ORDER BY id FOR UPDATE",
                 (booking_id, booking.get("group_transition")),
             )
-            booking_ids = [row["id"] for row in cur.fetchall()]
+            locked = cur.fetchall()
+            if any(row["closed_at"] is not None for row in locked):
+                return {"ok": False, "code": "BOOKING_CLOSED",
+                        "message": "Бронь закрыта — сначала её должен открыть администратор."}
+            booking_ids = [row["id"] for row in locked]
             if contact and not booking.get("phone"):
                 # Only fill a missing number: rewriting one linked to a customer
                 # trips the customer/phone consistency trigger.

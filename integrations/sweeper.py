@@ -22,6 +22,9 @@ def cancel_expired_row(b: dict) -> bool:
         actor_type="system", reason="ttl_expired",
         target_state="unpaid" if hold else "cancelled", only_expired=hold,
     )
+    released = isinstance(res, dict) and bool((res.get("data") or {}).get("cancelled"))
+    if not released:  # paid, closed or taken by the other worker: the chat is not ours to wipe
+        return False
     # bookings.phone is digits-only; the live chat key uses the raw sender id
     # (Meta: digits, YCloud: '+digits'), so clear every spelling.
     for variant in phone_variants(b["phone"]):
@@ -29,7 +32,7 @@ def cancel_expired_row(b: dict) -> bool:
             clear_history(f"{pid}:{variant}")
         except Exception as exc:
             logger.error("[SWEEPER] clear_history failed for booking %s: %s", b["id"], exc)
-    return isinstance(res, dict) and bool((res.get("data") or {}).get("cancelled"))
+    return True
 
 
 def sweep_expired_bookings() -> None:

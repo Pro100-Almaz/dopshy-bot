@@ -339,7 +339,14 @@ def cancel_all_bookings(booking_id: int, actor_type: str = "chatbot:Бот",
                 (booking_id,),
             )
             _prev = cur.fetchone()
-            if _prev and _prev["closed_at"] is not None:
+            # The target and its day-crossing partner: the 026 trigger moves both,
+            # so either one closed refuses the call (as cancel_booking_trial does).
+            cur.execute(
+                "SELECT 1 FROM bookings WHERE closed_at IS NOT NULL AND (id = %s OR "
+                "group_transition = (SELECT group_transition FROM bookings WHERE id = %s)) FOR UPDATE",
+                (booking_id, booking_id),
+            )
+            if cur.fetchone():
                 return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
             cur.execute(
                 "UPDATE bookings SET state = 'cancelled', updated_at = NOW() FROM bookings "
@@ -357,9 +364,12 @@ def cancel_all_bookings(booking_id: int, actor_type: str = "chatbot:Бот",
             )
             cancelled_ids = [r["id"] for r in cur.fetchall()]
             if cancelled_ids:
-                _record_event(cur, booking_id, "cancelled", actor_type, actor_id, reason)
+                # Audit on a row this call really cancelled: the target, else the
+                # first later occurrence (target already cancelled earlier).
+                anchor = booking_id if booking_id in cancelled_ids else min(cancelled_ids)
+                _record_event(cur, anchor, "cancelled", actor_type, actor_id, reason)
                 _record_history(
-                    cur, booking_id, _history_source(actor_type, actor_id),
+                    cur, anchor, _history_source(actor_type, actor_id),
                     key="cancel_all_bookings",
                     date=_prev["date"] if _prev else "",
                     customer_name=(_prev["customer_name"] if _prev else "") or "",

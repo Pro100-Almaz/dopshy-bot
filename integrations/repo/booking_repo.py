@@ -572,6 +572,8 @@ def get_expired_bookings(session_ttl_seconds: int) -> list[dict]:
                 FROM bookings
                 WHERE NOT is_test
                   AND ((state = 'awaiting_payment' AND reserved_until < NOW()
+                        -- a closed row keeps its money; cancel_booking_trial refuses it anyway
+                        AND closed_at IS NULL
                         -- never auto-released: FS Dopsy and contract bookings (ТЗ items 2-4)
                         AND NOT is_fs_dopsy
                         AND NOT EXISTS (SELECT 1 FROM contract_bookings cb
@@ -607,8 +609,12 @@ def cancel_draft_awaiting_payment(phone: str) -> bool:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("""
                 UPDATE bookings SET state = 'cancelled', updated_at = NOW()
-                WHERE id = (SELECT id FROM bookings WHERE phone = ANY(%s) AND state IN ('draft', 'awaiting_consent', 'awaiting_payment')
-                ORDER BY created_at DESC 
+                WHERE id = (SELECT id FROM bookings b WHERE phone = ANY(%s)
+                AND state IN ('draft', 'awaiting_consent', 'awaiting_payment')
+                -- closed rows (and an open half whose partner is closed) keep their money
+                AND closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM bookings p
+                    WHERE p.group_transition = b.group_transition AND p.closed_at IS NOT NULL)
+                ORDER BY created_at DESC
                 LIMIT 1)
             """, (phone_variants(phone),))
 
