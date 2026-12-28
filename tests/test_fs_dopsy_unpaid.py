@@ -32,7 +32,6 @@ def _quiet(monkeypatch):
     monkeypatch.setattr(booking_sheets, "refresh_week_sheet", lambda *a, **k: None)
     monkeypatch.setattr(config, "FS_DOPSY_PHONE", _FS)
     monkeypatch.setattr(config, "PAYMENT_TTL_SECONDS", 900)
-    monkeypatch.setattr(config, "ADMIN_PAYMENT_TTL_SECONDS", 3600)
 
 
 @pytest.fixture
@@ -104,7 +103,8 @@ def _pay(bid):
 def test_env_example_ships_the_15_minute_bot_hold():
     text = (Path(__file__).parent.parent / ".env.example").read_text()
     assert "PAYMENT_TTL_SECONDS=900" in text.splitlines()
-    assert "ADMIN_PAYMENT_TTL_SECONDS=3600" in text.splitlines()
+    # Owner answer 3: one 15-minute hold everywhere; the admin knob is gone.
+    assert not any(line.startswith("ADMIN_PAYMENT_TTL_SECONDS") for line in text.splitlines())
 
 
 def test_bot_chat_invoice_holds_15_minutes(apipay, monkeypatch):
@@ -114,16 +114,17 @@ def test_bot_chat_invoice_holds_15_minutes(apipay, monkeypatch):
     assert 870 < _hold_secs(bid) <= 900
 
 
-def test_admin_batch_defaults_to_the_admin_hold_and_says_so(api, apipay, outbox):
+def test_admin_batch_holds_15_minutes_and_says_so(api, apipay, outbox):
     bid = _admin_batch(api, "2027-11-02")
-    assert 3570 < _hold_secs(bid) <= 3600
-    assert "через 60 мин" in outbox[-1][2]
+    assert 870 < _hold_secs(bid) <= 900
+    assert "через 15 мин" in outbox[-1][2]
 
 
-def test_client_is_told_the_hold_the_batch_really_got(api, apipay, outbox):
-    bid = _admin_batch(api, "2027-11-03", reserved_until=45)
-    assert 2670 < _hold_secs(bid) <= 2700
-    assert "через 45 мин" in outbox[-1][2]
+def test_client_reserved_until_is_ignored(api, apipay, outbox):
+    """The server owns the hold: the panel and landing still send 60."""
+    bid = _admin_batch(api, "2027-11-03", reserved_until=60)
+    assert 870 < _hold_secs(bid) <= 900
+    assert "через 15 мин" in outbox[-1][2]
 
 
 def test_billed_24h_hold_gets_the_admin_hold(api, apipay, outbox):
@@ -132,8 +133,8 @@ def test_billed_24h_hold_gets_the_admin_hold(api, apipay, outbox):
                  headers=_HDR)
     bid = r.get_json()["booking_ids"][0]
     assert api.post(f"/api/manager/bookings/{bid}/request-payment", json={}, headers=_HDR).status_code == 200
-    assert 3570 < _hold_secs(bid) <= 3600
-    assert "через 60 мин" in outbox[-1][2]
+    assert 870 < _hold_secs(bid) <= 900
+    assert "через 15 мин" in outbox[-1][2]
 
 
 def test_link_payment_keeps_its_own_hold(api, apipay):
@@ -142,7 +143,7 @@ def test_link_payment_keeps_its_own_hold(api, apipay):
                  json={"phone": _WA, "consent": {"accepted": True}, "slots": [_slot(1, "2027-11-05")]},
                  headers=_HDR)
     assert r.get_json()["payment"]["method"] == "link"
-    assert 7170 < _hold_secs(r.get_json()["booking_ids"][0]) <= 7200
+    assert 870 < _hold_secs(r.get_json()["booking_ids"][0]) <= 900
 
 
 # ---------------------------------------------------------------------------
@@ -283,10 +284,13 @@ def test_late_payment_on_a_cancelled_booking_is_not_reinstated(api, apipay, sent
 
 @pytest.mark.no_db
 @pytest.mark.parametrize("booking,payments,expected", [
-    ({"state": "awaiting_payment", "paid_avans": 5000, "first_paid_at": None}, [], 0),
-    ({"state": "confirmed", "paid_avans": 5000, "first_paid_at": "x"}, [5000], 5000),
-    ({"state": "confirmed", "paid_avans": 0, "paid_cash": 3000, "first_paid_at": "x"}, [], 3000),
-    ({"state": "unpaid", "paid_avans": 10000, "first_paid_at": None}, [], 0),
+    ({"state": "awaiting_payment", "paid_avans": 5000, "avans_received_at": None}, [], 0),
+    ({"state": "confirmed", "paid_avans": 5000, "avans_received_at": "x"}, [5000], 5000),
+    ({"state": "confirmed", "paid_avans": 0, "paid_cash": 3000, "avans_received_at": None}, [], 3000),
+    ({"state": "unpaid", "paid_avans": 10000, "avans_received_at": None}, [], 0),
+    # the overcount: expected 10000 never marked, 7000 cash → 7000, not 17000
+    ({"state": "confirmed", "paid_avans": 10000, "paid_cash": 7000, "first_paid_at": "x",
+      "avans_received_at": None}, [], 7000),
 ])
 def test_paid_received_counts_only_money_that_arrived(booking, payments, expected):
     from blueprints.manager_api import _combine_bookings_payments

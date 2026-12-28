@@ -193,13 +193,14 @@ def _combine_bookings_payments(bookings: list[dict], payments: list[dict]) -> li
         booking["last_receipt_date"] = latest_receipt.get(bid)
         for p in ("paid_kaspi_qr", "paid_cash", "paid_avans"):
             booking[p] = booking.get(p) or 0
-        # Money that really arrived (ТЗ item 4): 0 while the avans is only
-        # expected; the avans is not counted twice once ApiPay paid it.
-        booking["paid_received"] = (
-            booking["paid_api"] + Decimal(str(booking["paid_kaspi_qr"]))
-            + Decimal(str(booking["paid_cash"]))
-            + booking_refunds._received_avans(booking.get("state"), booking["paid_avans"],
-                                              booking["paid_api"], booking.get("first_paid_at")))
+        # Money that really arrived (owner answers 1-2): the avans counts only
+        # once received, never twice with its ApiPay payment; plus what is left
+        # to collect and whether the ended game still needs closing.
+        booking.update(booking_refunds.money(booking, booking["paid_api"],
+                                             booking.get("refunded_total") or 0))
+        booking["avans_received"] = booking.get("avans_received_at") is not None
+        if booking.get("is_fs_dopsy"):
+            booking["phone"] = None  # the hidden system customer is never shown
     return bookings
 
 
@@ -866,7 +867,9 @@ def create_bookings_batch():
 
     Body: {slots: [{field, date, time_start, time_end,
                     repeat_mode?, repeat_until?}, ...],
-           customer?, phone?, notes?, prepayment?, reserved_until?, updated_by?}
+           customer?, phone?, notes?, prepayment?, updated_by?}
+    (`reserved_until` is ignored: holds are PAYMENT_TTL_SECONDS, 24h for
+    `hold_without_payment`.)
     Each slot is one merged interval; the backend expands `repeat_mode`
     (none|daily|weekly|monthly, until `repeat_until`) into one booking per
     occurrence. Creation is atomic: a single conflict rejects the whole batch.
@@ -916,7 +919,7 @@ def _create_bookings_batch(body: dict) -> tuple[dict, int]:
             "slots": [{k: v for k, v in s.items() if k != "discount_id"} if isinstance(s, dict) else s
                       for s in slots] if isinstance(slots, list) else slots,
             "customer": config.FS_DOPSY_NAME, "phone": config.FS_DOPSY_PHONE,
-            "notes": body.get("notes"), "price_total": 0, "prepayment": 0, "reserved_until": 0,
+            "notes": body.get("notes"), "price_total": 0, "prepayment": 0,
             "source": body.get("source") or body.get("updated_by") or "Неизвестен",
         }
     consent = body.get("consent")
@@ -972,7 +975,10 @@ def _create_bookings_batch(body: dict) -> tuple[dict, int]:
     link_reason = None
     consent_channel = "site"
     state = "awaiting_payment"
-    reserved_until = body.get("reserved_until", max(1, config.ADMIN_PAYMENT_TTL_SECONDS // 60))
+    # Owner answer 3: every unpaid site/admin booking is held 15 minutes, set
+    # here — a client's reserved_until is ignored. Only the admin's explicit
+    # 24h hold is longer.
+    reserved_until = max(1, config.PAYMENT_TTL_SECONDS // 60)
     if hold_without_payment:
         # A 24-hour administrative hold is intentionally detached from ApiPay.
         reserved_until = 24 * 60
@@ -1248,7 +1254,7 @@ def request_payment_for_hold(booking_id: int):
                 link_reason = "check_failed"
     payload, status = _batch_success({"customer": booking.get("customer_name")},
                                      {"data": data}, contact, kaspi_phone, link_reason,
-                                     config.ADMIN_PAYMENT_TTL_SECONDS // 60)
+                                     config.PAYMENT_TTL_SECONDS // 60)
     return jsonify(payload), status
 
 
@@ -1381,7 +1387,76 @@ def patch_booking(booking_id: int):
             except Exception as exc:
                 logger.error("[MANAGER_API] sheet sync failed for booking %s: %s", booking_id, exc)
 
-    return jsonify(res), (200 if res["ok"] else 400 if res.get("code") == "FS_DOPSY_LOCKED" else 404)
+    return jsonify(res), (200 if res["ok"] else
+                          {"FS_DOPSY_LOCKED": 400, "BOOKING_CLOSED": 409}.get(res.get("code"), 404))
+
+
+# HTTP status of the close / reopen / avans-received error codes.
+_MONEY_STATUS = {"INVALID": 400, "AMOUNT_REQUIRED": 400, "NOT_FOUND": 404}
+
+
+def _money_reply(booking_id: int, res: dict, notify_confirmed: bool = False):
+    """Shared tail of close / reopen / avans-received: the re-read row."""
+    if not res["ok"]:
+        return jsonify(res), _MONEY_STATUS.get(res["code"], 409)
+    data = res.get("data") or {}
+    if data.get("old_state") != data.get("state") and data.get("state") == "confirmed":
+        # Settled by a person: retire an invoice still open in Kaspi.
+        apipay_service.cancel_invoices_for_bookings([booking_id], reason="confirmed_by_admin")
+    row = repo.get_booking(booking_id)
+    if notify_confirmed and data.get("changed") and data.get("old_state") != data.get("state"):
+        client_notify.notify_booking(row, "manager_confirmed")
+    try:
+        upsert_booking_row(row)
+        _single_table_write(row)
+    except Exception as exc:  # the sheet is a best-effort view
+        logger.error("[MANAGER_API] sheet sync failed for booking %s: %s", booking_id, exc)
+    row = _combine_bookings_payments([row], booking_service.get_payments())[0]
+    return jsonify({"ok": True, "code": res["code"], "data": _serialize(row)}), 200
+
+
+@manager_api.post("/api/manager/bookings/<int:booking_id>/close")
+def close_booking(booking_id: int):
+    """Owner answer 2: after the game the manager records what was collected
+    and closes the booking. Body: `{paid_cash, paid_kaspi_qr, comment?,
+    avans_received?, source?}` — the amounts are ABSOLUTE bucket totals."""
+    body = request.get_json(silent=True) or {}
+    comment = body.get("comment")
+    if (comment is not None and not isinstance(comment, str)) or len(comment or "") > 500 \
+            or not isinstance(body.get("avans_received", False), bool):
+        return jsonify({"ok": False, "code": "INVALID",
+                        "message": "comment — строка до 500 символов, avans_received — boolean."}), 400
+    res = booking_service.close_booking(
+        booking_id, body.get("paid_cash"), body.get("paid_kaspi_qr"), comment=comment or None,
+        avans_received=body.get("avans_received", False),
+        source=body.get("source") or _api_key_actor())
+    return _money_reply(booking_id, res)
+
+
+@manager_api.post("/api/manager/bookings/<int:booking_id>/reopen")
+def reopen_booking(booking_id: int):
+    """Admin undo of a close. Body: `{reason?, source?}`. Money is untouched."""
+    body = request.get_json(silent=True) or {}
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return jsonify({"ok": False, "code": "INVALID", "message": "reason — строка."}), 400
+    res = booking_service.reopen_booking(booking_id, reason=reason or None,
+                                         source=body.get("source") or _api_key_actor())
+    return _money_reply(booking_id, res)
+
+
+@manager_api.post("/api/manager/bookings/<int:booking_id>/avans-received")
+def avans_received(booking_id: int):
+    """«Аванс алдым»: the expected avans arrived outside ApiPay.
+    Body: `{received: bool = true, amount?: number > 0, source?}`."""
+    body = request.get_json(silent=True) or {}
+    received = body.get("received", True)
+    if not isinstance(received, bool):
+        return jsonify({"ok": False, "code": "INVALID", "message": "received — boolean."}), 400
+    res = booking_service.mark_avans_received(
+        booking_id, amount=body.get("amount"), received=received,
+        source=body.get("source") or _api_key_actor())
+    return _money_reply(booking_id, res, notify_confirmed=True)
 
 
 @manager_api.get("/api/manager/bookings/<int:booking_id>/refunds")
@@ -1465,6 +1540,10 @@ def _notify_if_rescheduled(before: dict | None, after: dict) -> None:
 def delete_booking(booking_id: int):
     # NB: the parameter name must match the <int:booking_id> route variable —
     # Flask passes it by keyword.
+    current = repo.get_booking(booking_id)
+    if current and current.get("closed_at"):
+        return jsonify({"ok": False, "code": "BOOKING_CLOSED",
+                        "message": "Бронь закрыта — сначала её должен открыть администратор."}), 409
     res = postgres.cancel_booking_trial(bot_name="dopsy_bot",
         object_id=booking_id, actor_type="manager", actor_id=_api_key_actor(), reason="manager_cancel"
     )

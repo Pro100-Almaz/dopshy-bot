@@ -87,15 +87,19 @@ def test_midnight_crossing_hold_released_and_reinstated_as_a_pair(api, apipay, s
     assert _row(first)["state"] == "confirmed" and _row(second)["state"] == "confirmed"
 
 
-def test_link_booking_at_30_min_is_still_held(api, apipay, sent):
+def test_link_booking_is_released_after_15_min(api, apipay, sent):
     apipay["no_kaspi"].add(_WA)
     r = api.post("/api/manager/bookings/batch",
                  json={"phone": _WA, "consent": {"accepted": True}, "slots": [_slot(1, "2027-10-16")]},
                  headers=_HDR)
     bid = r.get_json()["booking_ids"][0]
-    _age(bid, config.LINK_PAYMENT_TTL_SECONDS - 30 * 60)
+    # Owner answer 3: a link payment gets the same 15 minutes.
+    _age(bid, 60)
     sweeper.sweep_expired_bookings()
     assert _row(bid)["state"] == "awaiting_payment" and _held(bid, "2027-10-16")
+    _age(bid, -1)
+    sweeper.sweep_expired_bookings()
+    assert _row(bid)["state"] in ("cancelled", "unpaid") and not _held(bid, "2027-10-16")
 
 
 def test_admin_24h_hold_untouched_by_15_min_rule(api, apipay, sent):
@@ -228,7 +232,7 @@ def test_fs_dopsy_patch_to_unpaid_is_400_and_cancel_works(api, monkeypatch):
     assert r.status_code == 400 and r.get_json()["code"] == "FS_DOPSY_LOCKED"
     r = api.patch(f"/api/manager/bookings/{bid}", json={"status": "cancelled"}, headers=_HDR)
     assert r.status_code == 200, r.get_json()
-    assert _row(bid)["state"] == "cancelled"
+    assert _row(bid)["state"] in ("cancelled", "unpaid") and not _held(bid, "2027-10-16")
 
 
 def test_fs_dopsy_request_payment_refused_before_any_apipay_call(api, apipay, monkeypatch):

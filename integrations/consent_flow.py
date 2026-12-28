@@ -34,7 +34,7 @@ Every path that wants money goes through here:
       still none, or the check itself failed
                  → `switch_to_link`: «Администратор сізбен байланысады», the
                    admin is alerted, the client also gets the Kaspi payment link
-                   (awaiting_payment, slot held LINK_PAYMENT_TTL_SECONDS)
+                   (awaiting_payment, slot held PAYMENT_TTL_SECONDS)
 
 The tap on a template button is an inbound message, so it opens the 24h window
 and everything after it can be free-form.
@@ -412,9 +412,9 @@ def bill_hold(booking_id: int, *, phone: str | None = None,
     The admin manages the booking, so the offer counts as accepted (consent
     channel 'admin'), exactly like an admin-created booking. In one
     transaction: consent recorded, then either the invoice is queued
-    (awaiting_payment, payment_method='kaspi_invoice', ADMIN_PAYMENT_TTL_SECONDS) or,
+    (awaiting_payment, payment_method='kaspi_invoice', PAYMENT_TTL_SECONDS) or,
     with `link_reason` (no Kaspi / check failed), the hold becomes a payment by
-    link (LINK_PAYMENT_TTL_SECONDS). `kaspi_phone` must already have been
+    link (PAYMENT_TTL_SECONDS). `kaspi_phone` must already have been
     checked. The send and the client's message are the caller's (after commit).
 
     Returns {ok, code, booking_ids, invoice?: queued, link?: {amount, booking_ids}}.
@@ -465,7 +465,7 @@ def bill_hold(booking_id: int, *, phone: str | None = None,
                 "       reserved_until = NOW() + make_interval(secs => %s), "
                 "       updated_at = NOW() "
                 " WHERE id = ANY(%s)",
-                (normalized, config.ADMIN_PAYMENT_TTL_SECONDS, booking_ids))
+                (normalized, config.PAYMENT_TTL_SECONDS, booking_ids))
             queued = apipay_service.queue_invoice(
                 cur, normalized, booking_ids, 1,
                 apipay_service._avans_description(1, customer or booking.get("customer_name")),
@@ -683,7 +683,7 @@ def alert_admin_link(rows: list[dict], client_phone: str | None, payment_phone: 
     client = (f"{_client_label(rows, client_phone)}, "
               f"номер для оплаты {display_phone(payment_phone)}")
     details = (f"Аванс к оплате по ссылке: {_fmt_amount(amount)}. "
-               f"Бронь снимется через {config.LINK_PAYMENT_TTL_SECONDS // 60} мин без "
+               f"Бронь снимется через {config.PAYMENT_TTL_SECONDS // 60} мин без "
                f"подтверждения. Счёт Kaspi на другой номер: "
                f"POST /api/manager/bookings/{rows[0]['id']}/invoice.")
     return client_notify.alert_admin(what, client, _booking_label(rows), details)
@@ -776,7 +776,7 @@ def issue_invoice(req_id: int, kaspi_phone: str) -> dict:
 def switch_to_link(req_id: int, payment_phone: str, reason: str) -> dict:
     """The payment number cannot be billed in Kaspi: hold the bookings for a
     payment by link instead (awaiting_payment, payment_method='link', held for
-    LINK_PAYMENT_TTL_SECONDS) and alert the admin. The CLIENT message is the
+    PAYMENT_TTL_SECONDS) and alert the admin. The CLIENT message is the
     caller's — it differs between the chat (free-form) and the website.
 
     Returns {ok, bookings, amount}.
@@ -811,14 +811,14 @@ def switch_to_link(req_id: int, payment_phone: str, reason: str) -> dict:
 
 
 def mark_link(cur, booking_ids: list[int]) -> None:
-    """Bookings to be paid by link: awaiting_payment, held LINK_PAYMENT_TTL_SECONDS."""
+    """Bookings to be paid by link: awaiting_payment, held PAYMENT_TTL_SECONDS."""
     cur.execute(
         "UPDATE bookings SET state = 'awaiting_payment', payment_method = 'link', "
         "       reserved_until = CASE WHEN reserved_until IS NULL THEN NULL "
         "            ELSE NOW() + make_interval(secs => %s) END, "
         "       updated_at = NOW() "
         " WHERE id = ANY(%s)",
-        (config.LINK_PAYMENT_TTL_SECONDS, list(booking_ids)))
+        (config.PAYMENT_TTL_SECONDS, list(booking_ids)))
     for bid in booking_ids:
         cur.execute(
             "INSERT INTO booking_events (booking_id, event, actor_type, note) "

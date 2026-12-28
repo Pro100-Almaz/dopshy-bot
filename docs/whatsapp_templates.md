@@ -133,7 +133,7 @@ Example values:
 «на номере для оплаты нет Kaspi» / «проверка номера в ApiPay не удалась»,
 `{{2}}` «Ерсултан, +7 700 123 45 67, номер для оплаты +7 707 111 22 33»,
 `{{3}}` «📅 5 ноября, 18:00–19:00 · поле 1 (#123)».
-The "2 часа" is `LINK_PAYMENT_TTL_SECONDS`; change the text if you change it.
+The approved text still says "2 часа"; the hold is now `PAYMENT_TTL_SECONDS` (15 min) — resubmit the template with the new wording.
 
 ## Two numbers per booking
 
@@ -148,7 +148,7 @@ If the payment number has no Kaspi, the bot asks for another number exactly
 once (fixed; a badly formatted number is re-asked and not counted). If none has Kaspi — or ApiPay cannot check it, or it is the website's
 payment number — the booking is **not** refused: the client is told
 «Администратор сізбен байланысады» and it waits in `awaiting_payment` with `payment_method = link` for
-`LINK_PAYMENT_TTL_SECONDS` (2h), the client gets the payment link (template 6
+`PAYMENT_TTL_SECONDS` (15 min), the client gets the payment link (template 6
 outside the window), and the admin gets template 7. The admin confirms the
 booking once the receipt arrives, or bills a corrected number with
 `POST /api/manager/bookings/{id}/invoice {kaspi_phone}`.

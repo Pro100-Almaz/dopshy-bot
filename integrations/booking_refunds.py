@@ -51,8 +51,6 @@ COUNTED = DONE + INFLIGHT
 
 _KEY_PREFIX = "dopshy-refund-"
 _HISTORY_SOURCE = "bot:ApiPay"
-# Before payment, paid_avans is only the avans the booking expects.
-_UNPAID_STATES = {"draft", "awaiting_consent", "awaiting_payment", "unpaid"}
 # Kaspi asks the buyer to confirm, or refuses this operation: we have no
 # buyer-link flow, so the manager finishes it in the ApiPay cabinet.
 _BUYER_CONFIRMATION = {"refund_requires_buyer_confirmation", "refund_rejected_by_kaspi"}
@@ -100,17 +98,57 @@ def refund_window_open(first_paid_at, now: datetime | None = None) -> bool | Non
     return now - first_paid_at <= timedelta(hours=config.REFUND_WINDOW_HOURS)
 
 
-def _received_avans(state, paid_avans, paid_api: Decimal, first_paid_at) -> Decimal:
+def _received_avans(paid_avans, paid_api: Decimal, avans_received_at) -> Decimal:
     """The part of paid_avans that is money actually received.
 
-    paid_avans is set at creation to the avans the booking EXPECTS; once the
-    client pays through the bot that same money also arrives as a `payments`
-    row (paid_api), so it counts only beyond that — and not at all when no
-    payment was ever recorded or the booking is still waiting for one.
+    paid_avans is the avans the booking EXPECTS (owner answer 1). It is money
+    only once a manager marked it received («алдым», avans_received_at), and
+    then only beyond what ApiPay already brought in (paid_api) — the same avans
+    is never counted twice. An avans paid through ApiPay is the payments row.
     """
-    if first_paid_at is None or state in _UNPAID_STATES:
+    if avans_received_at is None:
         return Decimal(0)
     return max(_dec(paid_avans) - paid_api, Decimal(0))
+
+
+# Bookings that can still be played and closed.
+_CLOSABLE_STATES = ("confirmed", "awaiting_payment", "awaiting_consent")
+
+
+def money(row: dict, paid_api, refunded_total=0, now: datetime | None = None) -> dict:
+    """The three sums of a booking (owner answer 2) and whether it needs closing.
+
+    paid_received = ApiPay + cash + Kaspi QR + the avans marked received.
+    remaining     = price_total − paid_received + refunded_total (negative =
+                    overpaid); 0 for FS Dopsy; None where a debt means nothing
+                    (contract games — paid by contract — and inactive rows).
+    close_status  fs_dopsy | contract | closed | not_applicable | not_closed | open
+    needs_close   the game ended and nobody closed it → red «Не закрыта».
+    """
+    paid_api = _dec(paid_api)
+    received = (paid_api + _dec(row.get("paid_cash")) + _dec(row.get("paid_kaspi_qr"))
+                + _received_avans(row.get("paid_avans"), paid_api, row.get("avans_received_at")))
+    end_at = row.get("end_at")
+    if row.get("is_fs_dopsy"):
+        status = "fs_dopsy"
+    elif row.get("has_contract"):
+        status = "contract"
+    elif row.get("closed_at"):
+        status = "closed"
+    elif row.get("state") not in _CLOSABLE_STATES:
+        status = "not_applicable"
+    elif end_at is not None and end_at <= (now or datetime.now(end_at.tzinfo)):
+        status = "not_closed"
+    else:
+        status = "open"
+    if status in ("contract", "not_applicable"):
+        remaining = None
+    elif status == "fs_dopsy":
+        remaining = Decimal(0)
+    else:
+        remaining = _dec(row.get("price_total")) - received + _dec(refunded_total)
+    return {"paid_received": received, "remaining": remaining,
+            "close_status": status, "needs_close": status == "not_closed"}
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +178,7 @@ def _summary(cur, booking_id: int, lock: bool = False) -> dict | None:
     """
     cur.execute(
         "SELECT id, phone, date, time_start, time_end, field, price_total, state, "
-        "       paid_kaspi_qr, paid_cash, paid_avans, first_paid_at "
+        "       paid_kaspi_qr, paid_cash, paid_avans, first_paid_at, avans_received_at "
         "  FROM bookings WHERE id = %s" + (" FOR UPDATE" if lock else ""),
         (booking_id,),
     )
@@ -205,8 +243,7 @@ def _summary(cur, booking_id: int, lock: bool = False) -> dict | None:
         blocked = "nothing_left"
 
     paid_total = (paid_api + _dec(booking["paid_kaspi_qr"]) + _dec(booking["paid_cash"])
-                  + _received_avans(booking["state"], booking["paid_avans"], paid_api,
-                                    booking["first_paid_at"]))
+                  + _received_avans(booking["paid_avans"], paid_api, booking["avans_received_at"]))
     return {
         "booking": booking,
         "price_total": price_total,

@@ -315,7 +315,7 @@ re-asked, not counted) and tried; exactly one such retry ask (fixed). Still
 no Kaspi after that, ApiPay unable to check, or a website payment number without
 Kaspi → **no refusal**: the client is told «Администратор сізбен байланысады»,
 bookings go `awaiting_payment` with `payment_method = link` for
-`LINK_PAYMENT_TTL_SECONDS`, the client gets `KASPI_PAYMENT_URL`, and
+`PAYMENT_TTL_SECONDS` (15 min), the client gets `KASPI_PAYMENT_URL`, and
 `ADMIN_ALERT_PHONE` gets an alert to confirm the payment by hand. The
 website response carries `payment: {method: "link", url, amount, reason}`
 (`no_kaspi` | `check_failed`); with an invoice, `payment: {method:
@@ -327,6 +327,6 @@ website response carries `payment: {method: "link", url, amount, reason}`
 notify the client (`booking_edited`).
 
 Config: `OFFER_URL`, `OFFER_VERSION`, `CONSENT_TEXT_VERSION`,
-`CONSENT_TTL_SECONDS` (1800), `LINK_PAYMENT_TTL_SECONDS` (7200),
+`CONSENT_TTL_SECONDS` (1800), `PAYMENT_TTL_SECONDS` (900),
 `ADMIN_ALERT_PHONE`, `WA_TEMPLATE_LANG` (ru), `WA_TEMPLATE_<PURPOSE>` for each
 template in `docs/whatsapp_templates.md`.

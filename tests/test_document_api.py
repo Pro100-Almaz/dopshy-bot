@@ -69,7 +69,7 @@ def test_extract_data_builds_report_payload(monkeypatch):
                 "paid_cash": Decimal("10000"),
                 "paid_kaspi_qr": None,
                 "paid_avans": Decimal("5000"),
-                "first_paid_at": datetime(2026, 8, 3, 9, 0),
+                "avans_received_at": datetime(2026, 8, 3, 9, 0),
                 "source": "manager",
             },
             {
@@ -119,6 +119,9 @@ def test_extract_data_builds_report_payload(monkeypatch):
     assert data["summary"]["load_level_percent"] == 0.13
     assert data["bookings"][0]["paid_api"] == 25000
     assert data["bookings"][0]["total_paid_amount"] == 35000
+    assert data["bookings"][0]["paid_received"] == 35000
+    assert data["bookings"][0]["prepayment"] == 0   # the avans came inside the ApiPay payment
+    assert data["bookings"][0]["remaining"] == 5000
     assert data["bookings"][1]["duration_hours"] == 1
 
 
@@ -140,7 +143,7 @@ def test_extract_data_aggregates_multiple_payments_and_receipt_strings(monkeypat
                 "paid_cash": "1000",
                 "paid_kaspi_qr": "2000",
                 "paid_avans": "3000",
-                "first_paid_at": "2026-08-03T10:00:00+05:00",
+                "avans_received_at": "2026-08-03T10:00:00+05:00",
                 "source": None,
             },
             {

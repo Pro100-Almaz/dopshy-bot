@@ -706,6 +706,29 @@ def _discount_edit_gross(fields: dict, recomputed_gross: Decimal | None,
     return gross
 
 
+# A closed booking (closed_at) refuses changes to these; notes/customer pass.
+_CLOSED_LOCKED_FIELDS = {"price_total", "paid_cash", "paid_kaspi_qr", "paid_avans", "state"}
+
+
+def _same_value(key: str, old, new) -> bool:
+    """Is a PATCH value the one the row already has (an edit form's resend)?"""
+    if key in ("price_total", "paid_cash", "paid_kaspi_qr", "paid_avans"):
+        try:
+            return _to_decimal(old) == _to_decimal(new if new != "" else None)
+        except (InvalidOperation, TypeError, ValueError):
+            return False
+    if key in ("field", "discount_id"):
+        old = None if old in (None, "") else str(int(old))
+        try:
+            new = None if new in (None, "") else str(int(new))
+        except (TypeError, ValueError):
+            return False
+        return old == new
+    if key in ("time_start", "time_end"):
+        return str(old)[:5] == str(new)[:5]
+    return str(old) == str(new)
+
+
 def _is_fs_dopsy(booking_id: int) -> bool:
     with _conn() as conn:
         with conn.cursor() as cur:
@@ -765,7 +788,11 @@ def manager_update_booking(booking_id: int, actor_id: str | None = None, **field
     recomputed_gross: Decimal | None = None
     history_cols = (["state"] if "state" in patch else []) + \
                    [f for f in _PAYMENT_HISTORY_KEYS if f in patch]
-    select_cols = set(history_cols)
+    # closed_at always, under the row lock: a PATCH racing a close must see it.
+    select_cols = set(history_cols) | {"closed_at"}
+    select_cols |= (_CLOSED_LOCKED_FIELDS & patch.keys()) | slot.keys()
+    if discount_requested:
+        select_cols.add("discount_id")
     if recompute_price:
         select_cols |= {"date", "time_start", "time_end", "field"}
     if discount_requested or customer_requested or recompute_price or "phone" in patch:
@@ -775,16 +802,29 @@ def manager_update_booking(booking_id: int, actor_id: str | None = None, **field
     try:
         with _conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                old = {}
-                if select_cols:
-                    cur.execute(
-                        f"SELECT {', '.join(select_cols)} FROM bookings WHERE id = %s",
-                        (booking_id,),
-                    )
-                    _prev = cur.fetchone()
-                    old = dict(_prev) if _prev else {}
-                    if not old:
-                        return _err("NOT_FOUND", "Бронь не найдена.")
+                cur.execute(
+                    f"SELECT {', '.join(sorted(select_cols))} FROM bookings WHERE id = %s FOR UPDATE",
+                    (booking_id,),
+                )
+                _prev = cur.fetchone()
+                old = dict(_prev) if _prev else {}
+                if not old:
+                    return _err("NOT_FOUND", "Бронь не найдена.")
+
+                if old["closed_at"] is not None:
+                    # A closed booking keeps its money, status and slot. Edit
+                    # forms resend every field, so unchanged values are dropped.
+                    for k in list((_CLOSED_LOCKED_FIELDS & patch.keys()) | slot.keys()):
+                        new_v = patch[k] if k in patch else slot[k]
+                        if not _same_value(k, old.get(k), new_v):
+                            return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
+                        patch.pop(k, None)
+                        slot.pop(k, None)
+                    if discount_requested:
+                        if not _same_value("discount_id", old.get("discount_id"), fields.get("discount_id")):
+                            return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
+                        discount_requested = False
+                    recompute_price = bool(slot) and "price_total" not in patch
 
                 if recompute_price and old:
                     eff_field = int(slot.get("field", old["field"]))
@@ -916,6 +956,192 @@ def manager_update_booking(booking_id: int, actor_id: str | None = None, **field
     except DiscountError as exc:
         return _err(exc.code, exc.message)
     return _err("NOT_FOUND", "Бронь не найдена.")
+
+
+# ---------------------------------------------------------------------------
+# Closing a booking and the received avans (owner answers 1-2)
+# ---------------------------------------------------------------------------
+
+_CLOSABLE_STATES = ("confirmed", "awaiting_payment", "awaiting_consent")
+_CLOSE_ROW_SQL = """SELECT id, state, is_fs_dopsy, closed_at, start_at, price_total,
+                           paid_cash, paid_kaspi_qr, paid_avans, avans_received_at,
+                           EXISTS (SELECT 1 FROM contract_bookings cb WHERE cb.booking_id = bookings.id)
+                               AS has_contract,
+                           (SELECT COALESCE(SUM(p.amount), 0) FROM payments p
+                             WHERE p.booking_id = bookings.id AND p.status = 'accepted') AS paid_api,
+                           (SELECT COALESCE(SUM(r.amount), 0) FROM booking_refunds r
+                             WHERE r.booking_id = bookings.id
+                               AND r.state IN ('recorded', 'refunded')) AS refunded_total
+                      FROM bookings WHERE id = %s FOR UPDATE"""
+# awaiting_* → confirmed once the money question is settled by a person.
+_CONFIRM_SQL = ("state = CASE WHEN state IN ('awaiting_payment', 'awaiting_consent') "
+                "THEN 'confirmed' ELSE state END")
+
+
+def _money_arg(value, positive: bool = False) -> Decimal | None:
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not d.is_finite() or d < 0 or (positive and d == 0):
+        return None
+    return d
+
+
+def close_booking(booking_id: int, paid_cash, paid_kaspi_qr, comment: str | None = None,
+                  avans_received: bool = False, source: str = "manager") -> dict:
+    """The manager records what was collected after the game and closes it.
+
+    paid_cash / paid_kaspi_qr are the ABSOLUTE final bucket values. With
+    `avans_received` the expected avans is marked received in the same
+    transaction. awaiting_* becomes confirmed. Closing with a debt is allowed.
+    """
+    cash, qr = _money_arg(paid_cash), _money_arg(paid_kaspi_qr)
+    if cash is None or qr is None:
+        return _err("INVALID", "paid_cash и paid_kaspi_qr — неотрицательные суммы.")
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(_CLOSE_ROW_SQL, (booking_id,))
+            row = cur.fetchone()
+            if not row:
+                return _err("NOT_FOUND", "Бронь не найдена.")
+            if row["is_fs_dopsy"] or row["has_contract"]:
+                return _err("NOT_CLOSABLE", "Бронь FS Dopsy или по договору не закрывается.")
+            if row["closed_at"] is not None:
+                return _err("ALREADY_CLOSED", "Бронь уже закрыта.")
+            if row["state"] not in _CLOSABLE_STATES:
+                return _err("BOOKING_WRONG_STATE", "Эту бронь нельзя закрыть в её статусе.")
+            if row["start_at"] is None or row["start_at"] > datetime.now(row["start_at"].tzinfo):
+                return _err("GAME_NOT_STARTED", "Игра ещё не началась.")
+            mark = bool(avans_received) and row["avans_received_at"] is None
+            if mark:
+                if row["paid_api"] > 0:
+                    return _err("ALREADY_PAID_ONLINE", "Аванс уже оплачен через Kaspi (ApiPay).")
+                if _to_decimal(row["paid_avans"]) <= 0:
+                    return _err("AMOUNT_REQUIRED", "Аванс не указан — укажите сумму.")
+            cur.execute(
+                "UPDATE bookings SET paid_cash = %s, paid_kaspi_qr = %s, " + _CONFIRM_SQL + ", "
+                "       avans_received_at = CASE WHEN %s THEN NOW() ELSE avans_received_at END, "
+                "       avans_received_by = CASE WHEN %s THEN %s ELSE avans_received_by END, "
+                "       closed_at = NOW(), closed_by = %s, updated_at = NOW() "
+                " WHERE id = %s RETURNING state",
+                (cash, qr, mark, mark, source, source, booking_id))
+            new_state = cur.fetchone()["state"]
+            for f, value in (("paid_cash", cash), ("paid_kaspi_qr", qr)):
+                if _to_decimal(row[f]) != value:
+                    _record_history(cur, booking_id, source, key=_PAYMENT_HISTORY_KEYS[f],
+                                    old_amount=_fmt_amount(row[f]), new_amount=_fmt_amount(value))
+            _record_status_change(cur, booking_id, row["state"], new_state, source)
+            if mark:
+                _record_history(cur, booking_id, source, key="avans_received",
+                                amount=_fmt_amount(row["paid_avans"]))
+            received = row["paid_api"] + cash + qr
+            if mark or row["avans_received_at"] is not None:
+                received += max(_to_decimal(row["paid_avans"]) - row["paid_api"], Decimal(0))
+            remaining = _to_decimal(row["price_total"]) - received + row["refunded_total"]
+            _record_history(cur, booking_id, source, key="booking_closed",
+                            cash=_fmt_amount(cash), qr=_fmt_amount(qr),
+                            received=_fmt_amount(received), remaining=_fmt_amount(remaining),
+                            comment=f" {comment}" if comment else "")
+            _record_event(cur, booking_id, "manager_closed", "manager", source, note=comment)
+    return _ok({"booking_id": booking_id, "old_state": row["state"], "state": new_state})
+
+
+def reopen_booking(booking_id: int, reason: str | None = None, source: str = "admin") -> dict:
+    """Admin undo of a close. Money is untouched."""
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT closed_at FROM bookings WHERE id = %s FOR UPDATE", (booking_id,))
+            row = cur.fetchone()
+            if not row:
+                return _err("NOT_FOUND", "Бронь не найдена.")
+            if row["closed_at"] is None:
+                return _err("NOT_CLOSED", "Бронь не закрыта.")
+            cur.execute("UPDATE bookings SET closed_at = NULL, closed_by = NULL, updated_at = NOW() "
+                        "WHERE id = %s", (booking_id,))
+            _record_history(cur, booking_id, source, key="booking_reopened",
+                            reason=f" {reason}" if reason else "")
+            _record_event(cur, booking_id, "manager_reopened", "manager", source, note=reason)
+    return _ok({"booking_id": booking_id})
+
+
+def mark_avans_received(booking_id: int, amount=None, received: bool = True,
+                        source: str = "manager") -> dict:
+    """«Аванс алдым»: the expected avans (paid_avans) arrived outside ApiPay.
+
+    `amount`, when given, overwrites paid_avans. awaiting_* becomes confirmed;
+    an 'unpaid' row is reinstated if its slot is still free (else SLOT_TAKEN).
+    `received=False` removes the mark (and first_paid_at, when no other money
+    is on the booking). data.changed tells a real transition from a repeat.
+    """
+    new_avans = None
+    if received and amount not in (None, ""):
+        new_avans = _money_arg(amount, positive=True)
+        if new_avans is None:
+            return _err("INVALID", "amount — положительная сумма.")
+    try:
+        with _conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(_CLOSE_ROW_SQL, (booking_id,))
+                row = cur.fetchone()
+                if not row:
+                    return _err("NOT_FOUND", "Бронь не найдена.")
+                if row["is_fs_dopsy"] or row["has_contract"]:
+                    return _err("NOT_APPLICABLE", "У брони FS Dopsy или по договору нет аванса.")
+                if row["closed_at"] is not None:
+                    return _err("BOOKING_CLOSED", "Бронь закрыта — сначала её должен открыть администратор.")
+                done = {"booking_id": booking_id, "old_state": row["state"], "state": row["state"]}
+
+                if not received:
+                    if row["avans_received_at"] is None:
+                        return _ok({**done, "changed": False})
+                    cur.execute(
+                        "UPDATE bookings SET avans_received_at = NULL, avans_received_by = NULL, "
+                        "       first_paid_at = CASE WHEN %s = 0 AND COALESCE(paid_cash, 0) "
+                        "            + COALESCE(paid_kaspi_qr, 0) = 0 THEN NULL ELSE first_paid_at END, "
+                        "       updated_at = NOW() WHERE id = %s",
+                        (row["paid_api"], booking_id))
+                    _record_history(cur, booking_id, source, key="avans_unmarked",
+                                    amount=_fmt_amount(row["paid_avans"]))
+                    _record_event(cur, booking_id, "avans_unmarked", "manager", source)
+                    return _ok({**done, "changed": True})
+
+                if row["state"] in ("cancelled", "failed", "draft"):
+                    return _err("BOOKING_WRONG_STATE", "Бронь отменена — аванс не отмечается.")
+                if row["paid_api"] > 0:
+                    return _err("ALREADY_PAID_ONLINE",
+                                "По брони уже есть оплата через Kaspi (ApiPay). Остальное внесите "
+                                "наличными или Kaspi QR при закрытии.")
+                old_avans = _to_decimal(row["paid_avans"])
+                target = new_avans if new_avans is not None else old_avans
+                if target <= 0:
+                    return _err("AMOUNT_REQUIRED", "Аванс не указан — укажите сумму.")
+                if row["avans_received_at"] is not None and target == old_avans:
+                    return _ok({**done, "changed": False})
+
+                if row["state"] == "unpaid":
+                    # The EXCLUDE constraint refuses it if the slot was rebooked.
+                    cur.execute("UPDATE bookings SET state = 'confirmed', updated_at = NOW() "
+                                "WHERE id = %s", (booking_id,))
+                cur.execute(
+                    "UPDATE bookings SET paid_avans = %s, " + _CONFIRM_SQL + ", "
+                    "       avans_received_at = COALESCE(avans_received_at, NOW()), "
+                    "       avans_received_by = COALESCE(avans_received_by, %s), updated_at = NOW() "
+                    " WHERE id = %s RETURNING state",
+                    (target, source, booking_id))
+                new_state = cur.fetchone()["state"]
+                if target != old_avans:
+                    _record_history(cur, booking_id, source, key="manager_avans_change",
+                                    old_amount=_fmt_amount(old_avans), new_amount=_fmt_amount(target))
+                _record_status_change(cur, booking_id, row["state"], new_state, source)
+                if row["avans_received_at"] is None:
+                    _record_history(cur, booking_id, source, key="avans_received",
+                                    amount=_fmt_amount(target))
+                _record_event(cur, booking_id, "avans_received", "manager", source,
+                              note=f"amount={target}")
+    except psycopg2.errors.ExclusionViolation:
+        return _err("SLOT_TAKEN", "Слот уже занят другой бронью — верните аванс клиенту вручную.")
+    return _ok({**done, "state": new_state, "changed": True})
 
 
 _INSERT_BOOKING_SQL = """INSERT INTO bookings
@@ -1298,6 +1524,15 @@ def manager_create_bookings_batch(slots: list[dict], customer: str | None = None
     # pre-check and the covering date range of the existing-bookings query.
     expanded, fields, min_date, max_date = _expand_slots(slots, discount_id)
 
+    # The expected avans of a charged booking is its share of the REAL invoice:
+    # the typed prepayment split over the charged slots, else the default avans
+    # (apipay_service.queue_invoice bills exactly that).
+    avans_share = avans_per_booking
+    if avans_per_booking is not None and prepayment:
+        n_charged = sum(1 for e in expanded if e["repeat_mode"] == "none")
+        if n_charged:
+            avans_share = (Decimal(str(prepayment)) / n_charged).quantize(Decimal("0.01"))
+
     created: list[dict] = []
     booking_ids: list[int] = []
     chargeable_ids: list[int] = []     # bookings the batch avans invoice pays for
@@ -1320,7 +1555,7 @@ def manager_create_bookings_batch(slots: list[dict], customer: str | None = None
                         end_date=e["repeat_until"], repeat=e["repeat_mode"],
                         customer=customer, phone=phone, notes=notes,
                         price_total=price_total,
-                        prepayment=avans_per_booking if is_chargeable else prepayment,
+                        prepayment=avans_share if is_chargeable else prepayment,
                         actor_id=actor_id,
                         reserved_until=reserved_until, updated_by=updated_by,
                         state=state,

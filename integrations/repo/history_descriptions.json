@@ -16,6 +16,10 @@
   "apipay_send_failed": "Счёт ApiPay выставить не удалось ([REASON]) — бронь снята, слот освобождён.",
 
   "booking_created": "Создание брони.",
+  "booking_closed": "Бронь закрыта: наличные [CASH]тг, Kaspi QR [QR]тг, получено всего [RECEIVED]тг, остаток [REMAINING]тг.[COMMENT]",
+  "booking_reopened": "Бронь открыта снова.[REASON]",
+  "avans_received": "Аванс [AMOUNT]тг получен (отмечено вручную).",
+  "avans_unmarked": "Отметка о получении аванса [AMOUNT]тг снята.",
   "payment_rejected": "Оплата отклонена. [REJECT_REASON]",
   "cancel_all_bookings": "Все последующие брони начиная с [DATE] отменены для клиента [CUSTOMER_NAME] [CUSTOMER_PHONE]"
 }

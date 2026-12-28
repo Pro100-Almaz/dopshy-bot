@@ -118,6 +118,7 @@ def _booking_export_row(row: dict) -> dict:
     paid_kaspi_qr = _money(row.get("paid_kaspi_qr"))
     paid_api = _money(row.get("paid_api"))
     paid_avans = _money(row.get("paid_avans"))
+    money = booking_refunds.money(row, paid_api)
 
     return {
         "id": row.get("id"),
@@ -133,9 +134,12 @@ def _booking_export_row(row: dict) -> dict:
         "paid_api": _number(paid_api),
         "paid_avans": _number(paid_avans),
         # Same rule as the panel's paid_received: the expected avans counts only
-        # once money actually landed, and never twice with its ApiPay payment.
-        "total_paid_amount": _number(paid_cash + paid_kaspi_qr + paid_api + booking_refunds._received_avans(
-            row.get("state"), paid_avans, paid_api, row.get("first_paid_at"))),
+        # once received, and never twice with its ApiPay payment.
+        "prepayment": _number(booking_refunds._received_avans(paid_avans, paid_api,
+                                                              row.get("avans_received_at"))),
+        "total_paid_amount": _number(money["paid_received"]),
+        "paid_received": _number(money["paid_received"]),
+        "remaining": None if money["remaining"] is None else _number(money["remaining"]),
         "state": row.get("state") or "",
         "source": row.get("source") or "",
     }

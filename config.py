@@ -177,11 +177,10 @@ BOOKING_TIMEZONE: str = os.getenv("BOOKING_TIMEZONE", "Asia/Almaty")
 BOOKING_SESSION_TTL: int = int(os.getenv("BOOKING_SESSION_TTL", "1800"))  # seconds (30 min)
 # Academy trial signup: a draft untouched for TRIAL_DRAFT_KEEP_SECONDS is cancelled.
 TRIAL_DRAFT_KEEP_SECONDS: int = int(os.getenv("TRIAL_DRAFT_KEEP_SECONDS", "7200"))  # 120 minutes
-# Bot-chat ApiPay avans hold (ТЗ item 4): unpaid after this → slot released.
+# Unpaid avans hold (ТЗ item 4, owner answer 3): bot chat, website and admin
+# bookings, billed 24h holds and payment links alike — unpaid after this → slot
+# released. The only longer hold is the admin's explicit 24h hold.
 PAYMENT_TTL_SECONDS: int = int(os.getenv("PAYMENT_TTL_SECONDS", "900"))  # 15 minutes
-# Avans invoices raised by an admin or the website (and a billed 24h hold) —
-# outside the bot chat. The panel/site usually send their own reserved_until.
-ADMIN_PAYMENT_TTL_SECONDS: int = int(os.getenv("ADMIN_PAYMENT_TTL_SECONDS", "3600"))  # 1 hour
 KASPI_PAYMENT_URL: str = os.getenv("KASPI_PAYMENT_URL", "https://pay.kaspi.kz/pay/z7xcvrgq")
 # Public offer (оферта). The client must agree to it before any ApiPay invoice
 # is raised — see integrations/consent_flow.py.
@@ -196,10 +195,6 @@ CONSENT_TEXT_VERSION: str = os.getenv("CONSENT_TEXT_VERSION", "v2")
 REFUND_WINDOW_HOURS: int = int(os.getenv("REFUND_WINDOW_HOURS", "48"))
 # How long a slot is held (state awaiting_consent) while the client answers.
 CONSENT_TTL_SECONDS: int = int(os.getenv("CONSENT_TTL_SECONDS", "1800"))  # 30 minutes
-# Payment number without Kaspi (or the check failing): the client gets the
-# Kaspi payment link (KASPI_PAYMENT_URL), an admin is alerted to confirm the
-# payment by its receipt, and the slot is held this long meanwhile.
-LINK_PAYMENT_TTL_SECONDS: int = int(os.getenv("LINK_PAYMENT_TTL_SECONDS", "7200"))  # 2 hours
 # WhatsApp number (any format) alerted when a booking needs a person.
 ADMIN_ALERT_PHONE: str = os.getenv("ADMIN_ALERT_PHONE", "")
 
